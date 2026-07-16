@@ -27,7 +27,7 @@ def wind_mouse(
     m_0 = max_step
 
     while True:
-        dist = np.hypot(dest_x - start_x, dest_y - start_y)
+        dist = np.hypot(dest_x - current_x, dest_y - current_y)
         if dist < 1:
             break
 

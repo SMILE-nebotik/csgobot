@@ -61,13 +61,6 @@ class FOVMouseMovement:
         screen: CaptureRegion,
         fov: FOVConfig,
     ):
-        """
-        Initialize the FOV mouse movement calculator.
-
-        Args:
-            screen: The capture region (provides width/height)
-            fov: FOV configuration (provides angles and x360 calibration)
-        """
         self.screen = screen
         self.fov = fov
 
@@ -77,42 +70,21 @@ class FOVMouseMovement:
         self._focal_x = (screen.width / 2) / tan(radians(fov.horizontal / 2))
         self._focal_y = (screen.height / 2) / tan(radians(fov.vertical / 2))
         self._pixels_per_degree = fov.x360 / 360.0
+        
+        # Track sub-pixel movements so slow eases don't get stuck at 0
+        self._residual_x = 0.0
+        self._residual_y = 0.0
 
     def screen_to_angle(self, target_x: float, target_y: float) -> Tuple[float, float]:
-        """
-        Convert screen coordinates to angular offset from crosshair.
-
-        This is the core of the fix - using atan() instead of linear interpolation.
-
-        Args:
-            target_x: X coordinate of target on screen (pixels)
-            target_y: Y coordinate of target on screen (pixels)
-
-        Returns:
-            Tuple of (angle_x, angle_y) in degrees
-        """
         offset_x = target_x - self._center_x
         offset_y = target_y - self._center_y
-
         angle_x = degrees(atan(offset_x / self._focal_x))
         angle_y = degrees(atan(offset_y / self._focal_y))
-
         return angle_x, angle_y
 
-    def angle_to_mouse(self, angle_x: float, angle_y: float) -> Tuple[int, int]:
-        """
-        Convert angular offset to mouse movement units.
-
-        Args:
-            angle_x: Horizontal angle in degrees
-            angle_y: Vertical angle in degrees
-
-        Returns:
-            Tuple of (mouse_x, mouse_y) in raw mouse units
-        """
-        mouse_x = int(angle_x * self._pixels_per_degree)
-        mouse_y = int(angle_y * self._pixels_per_degree)
-
+    def angle_to_mouse(self, angle_x: float, angle_y: float) -> Tuple[float, float]:
+        mouse_x = angle_x * self._pixels_per_degree
+        mouse_y = angle_y * self._pixels_per_degree
         return mouse_x, mouse_y
 
     def get_move(
@@ -121,28 +93,26 @@ class FOVMouseMovement:
         target_y: float,
         smoothing: float = 1.0,
     ) -> AimResult:
-        """
-        Calculate the complete aim movement for a target.
-
-        This is the main method to call - it handles the full pipeline:
-        1. Screen coords → angles (using correct atan)
-        2. Angles → mouse units
-        3. Apply optional smoothing
-
-        Args:
-            target_x: X coordinate of target on screen (pixels)
-            target_y: Y coordinate of target on screen (pixels)
-            smoothing: Smoothing factor (1.0 = instant, >1.0 = slower)
-
-        Returns:
-            AimResult with all calculated values
-        """
         angle_x, angle_y = self.screen_to_angle(target_x, target_y)
-        mouse_x, mouse_y = self.angle_to_mouse(angle_x, angle_y)
+        raw_mouse_x, raw_mouse_y = self.angle_to_mouse(angle_x, angle_y)
 
         if smoothing > 1.0:
-            mouse_x = int(mouse_x / smoothing)
-            mouse_y = int(mouse_y / smoothing)
+            fraction = 1.0 / smoothing
+            move_x = raw_mouse_x * fraction
+            move_y = raw_mouse_y * fraction
+        else:
+            move_x = raw_mouse_x
+            move_y = raw_mouse_y
+
+        # Accumulate residuals so micro-movements < 1 pixel eventually trigger a move
+        self._residual_x += move_x
+        self._residual_y += move_y
+
+        mouse_x = int(self._residual_x)
+        mouse_y = int(self._residual_y)
+
+        self._residual_x -= mouse_x
+        self._residual_y -= mouse_y
 
         pixel_distance = sqrt((target_x - self._center_x)**2 + (target_y - self._center_y)**2)
         angular_distance = sqrt(angle_x**2 + angle_y**2)

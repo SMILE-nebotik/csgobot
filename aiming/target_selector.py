@@ -196,6 +196,18 @@ class TargetSelector:
         if not enemies:
             return None
 
+        # Sticky Targeting logic:
+        # Check if we were already shooting someone.
+        if hasattr(self, '_last_target_center') and self._last_target_center is not None:
+            # Look for an enemy near the last known center
+            last_x, last_y = self._last_target_center
+            for t in enemies:
+                t_x, t_y = t.center
+                # If the center of the bounding box is within 50 pixels of the last frame's target
+                if sqrt((t_x - last_x)**2 + (t_y - last_y)**2) < 50:
+                    self._last_target_center = t.center
+                    return t
+
         # If prioritizing heads, check if any heads are close enough
         if self.config.prioritize_heads:
             heads = [t for t in enemies if t.is_head]
@@ -208,10 +220,13 @@ class TargetSelector:
                 # Prefer head if it's not too much further than nearest target
                 # (within 1.5x the distance of nearest target)
                 if nearest_head.distance <= nearest_body.distance * 1.5:
+                    self._last_target_center = nearest_head.center
                     return nearest_head
 
         # Return nearest target
-        return min(enemies, key=lambda t: t.distance)
+        best_target = min(enemies, key=lambda t: t.distance)
+        self._last_target_center = best_target.center
+        return best_target
 
     def select_all_sorted(
         self,

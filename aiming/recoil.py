@@ -39,23 +39,15 @@ class RecoilCompensator:
     # State
     _firing: bool = False
     _shot_start_time: float = 0.0
+    
+    # Keep track of how much compensation we've already applied
+    _applied_x: float = 0.0
+    _applied_y: float = 0.0
 
     @classmethod
     def from_csv(cls, csv_path: str, multiplier: float = 1.0) -> "RecoilCompensator":
-        """
-        Load a recoil pattern from a CSV file.
-
-        CSV format: x_offset, y_offset, duration_ms
-
-        Args:
-            csv_path: Path to CSV file
-            multiplier: Compensation strength multiplier
-
-        Returns:
-            RecoilCompensator instance
-        """
+        """Load a recoil pattern from a CSV file."""
         pattern = []
-
         with open(csv_path, 'r', encoding='utf-8-sig') as f:
             reader = csv.reader(f)
             for row in reader:
@@ -74,6 +66,8 @@ class RecoilCompensator:
         """Call when the player starts firing."""
         self._firing = True
         self._shot_start_time = time.time()
+        self._applied_x = 0.0
+        self._applied_y = 0.0
 
     def stop_firing(self) -> None:
         """Call when the player stops firing."""
@@ -83,73 +77,75 @@ class RecoilCompensator:
         """Check if currently tracking a spray."""
         return self._firing
 
+    def _get_target_compensation_at_time(self, elapsed_ms: float) -> Tuple[float, float]:
+        """Calculate the exact mathematical compensation needed at a specific time (Lerp)."""
+        target_x = 0.0
+        target_y = 0.0
+        cumulative_time = 0.0
+
+        for step in self.pattern:
+            if elapsed_ms >= cumulative_time + step.duration_ms:
+                # Full step completed
+                target_x += step.x
+                target_y += step.y
+                cumulative_time += step.duration_ms
+            else:
+                # Partial step (Linear Interpolation)
+                if step.duration_ms > 0:
+                    fraction = (elapsed_ms - cumulative_time) / step.duration_ms
+                    target_x += step.x * fraction
+                    target_y += step.y * fraction
+                break
+                
+        return target_x, target_y
+
     def get_compensation(self) -> Tuple[float, float]:
         """
-        Get the current recoil compensation offset.
-
-        Returns:
-            (x_offset, y_offset) to apply to mouse movement
+        Get the recoil compensation offset for the CURRENT FRAME.
+        Returns the delta since the last frame.
         """
         if not self._firing or not self.pattern:
             return (0.0, 0.0)
 
         elapsed_ms = (time.time() - self._shot_start_time) * 1000
-
-        # Find the current pattern step based on elapsed time
-        cumulative_time = 0.0
-        total_x = 0.0
-        total_y = 0.0
-
-        for step in self.pattern:
-            if elapsed_ms > cumulative_time:
-                cumulative_time += step.duration_ms
-                total_x = step.x
-                total_y = step.y
-            else:
-                break
+        
+        # Calculate exactly where the crosshair SHOULD be pulled to by now
+        target_x, target_y = self._get_target_compensation_at_time(elapsed_ms)
+        
+        # The delta is the difference between where we need to be and where we already moved
+        delta_x = target_x - self._applied_x
+        delta_y = target_y - self._applied_y
+        
+        # Update state
+        self._applied_x = target_x
+        self._applied_y = target_y
 
         # Apply multiplier and return
-        # Note: Y is typically inverted (positive = down in screen coords)
+        # Note: Y is typically inverted (positive = down in screen coords to pull down)
         return (
-            total_x * self.multiplier,
-            -total_y * self.multiplier,  # Invert Y for compensation
+            delta_x * self.multiplier,
+            -delta_y * self.multiplier, 
         )
 
     def get_cumulative_compensation(self) -> Tuple[float, float]:
-        """
-        Get cumulative recoil compensation (sum of all steps so far).
-
-        This is useful for predicting where the spray will go.
-
-        Returns:
-            (total_x, total_y) cumulative offset
-        """
+        """Get total cumulative recoil compensation (sum of all steps so far)."""
         if not self._firing or not self.pattern:
             return (0.0, 0.0)
 
         elapsed_ms = (time.time() - self._shot_start_time) * 1000
-
-        cumulative_time = 0.0
-        total_x = 0.0
-        total_y = 0.0
-
-        for step in self.pattern:
-            if elapsed_ms > cumulative_time:
-                cumulative_time += step.duration_ms
-                total_x += step.x
-                total_y += step.y
-            else:
-                break
+        target_x, target_y = self._get_target_compensation_at_time(elapsed_ms)
 
         return (
-            total_x * self.multiplier,
-            -total_y * self.multiplier,
+            target_x * self.multiplier,
+            -target_y * self.multiplier,
         )
 
     def reset(self) -> None:
         """Reset the compensator state."""
         self._firing = False
         self._shot_start_time = 0.0
+        self._applied_x = 0.0
+        self._applied_y = 0.0
 
 
 class RecoilManager:

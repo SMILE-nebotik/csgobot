@@ -60,8 +60,14 @@ class YOLOv8Detector(BaseDetector):
         else:
             self.half_precision = half_precision
 
-        self.model = YOLO(weights_path)
-        self.model.to(self.device)
+        # Initialize model with explicit task parameter (required for ONNX)
+        self.is_compiled = str(weights_path).endswith('.engine') or str(weights_path).endswith('.onnx')
+        if self.is_compiled:
+            self.model = YOLO(weights_path, task="detect")
+            # Compiled models (ONNX/TensorRT) do not support .to() method
+        else:
+            self.model = YOLO(weights_path)
+            self.model.to(self.device)
 
         self._warmup()
 
@@ -97,15 +103,21 @@ class YOLOv8Detector(BaseDetector):
             image = image[:, :, :3]
 
         # Run inference
-        # Use FP16 quantization on CUDA for better performance
+        # Use FP16 quantization on CUDA for better performance (only for .pt models)
         predict_kwargs = {
             "source": image,
             "verbose": verbose,
             "conf": self.confidence_threshold,
             "iou": self.iou_threshold,
         }
-        if self.half_precision:
+        
+        # TensorRT/ONNX engines are already quantized, don't pass quantize arg
+        if self.half_precision and not self.is_compiled:
             predict_kwargs["quantize"] = "fp16"
+            
+        # ONNX models require device to be passed in predict_kwargs
+        if self.is_compiled:
+            predict_kwargs["device"] = 0 if self.device == "cuda" else "cpu"
 
         results = self.model.predict(**predict_kwargs)
 

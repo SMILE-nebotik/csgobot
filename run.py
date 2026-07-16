@@ -39,7 +39,7 @@ OBS_DEVICE_INDEX = -1  # -1 to use device name instead
 OBS_DEVICE_NAME = "OBS Virtual Camera"
 
 # YOLO model settings
-YOLO_WEIGHTS = "./yolov8/cs2_yolov8m_640_augmented_v4.pt"
+YOLO_WEIGHTS = "./yolov8/cs2_yolov8m_640_augmented_v4.onnx"
 CONFIDENCE_THRESHOLD = 0.7
 IOU_THRESHOLD = 0.2
 

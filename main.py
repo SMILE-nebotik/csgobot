@@ -315,8 +315,13 @@ def detection_process(
                 detections,
                 max_distance=config.aim.max_assist_distance,
             )
-
-            if target is not None:
+        else:
+            # Clear sticky targeting state if we release the aim key
+            if hasattr(target_selector, '_last_target_center'):
+                target_selector._last_target_center = None
+            target = None
+            
+        if target is not None:
                 aim_result = fov_mouse.get_move(
                     target.aim_x,
                     target.aim_y,
@@ -327,8 +332,8 @@ def detection_process(
                 if aim_result.pixel_distance > config.aim.dead_zone:
                     mouse.move_relative(aim_result.mouse_x, aim_result.mouse_y)
 
-                    if config.aim.one_shot:
-                        activated.clear()
+                    # Note: Removed one_shot clear here so it tracks continuously
+                    pass
 
                 # Auto-shoot if enabled and aimed close enough
                 if config.aim.auto_shoot:
