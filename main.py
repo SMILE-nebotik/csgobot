@@ -1,7 +1,7 @@
 """
 CS2 Aimbot entry point
 
-Architecture: [Grab Process] --queue--> [Detection Process] --queue--> [Preview Process]
+Architecture: [Grab Process] --shared memory--> [Detection Process] --queue--> [Preview Process]
 """
 
 import logging
@@ -419,8 +419,7 @@ def detection_process(
                 logger.debug(f"Target acquired: is_head={target.is_head}, confidence={target.confidence:.2f}, pos=({target.aim_x:.1f}, {target.aim_y:.1f})")
         else:
             # Clear sticky targeting state if we release the aim key
-            if hasattr(target_selector, '_last_target_center'):
-                target_selector._last_target_center = None
+            target_selector._last_target_center = None
             target = None
             last_aim_point = None
             position_filter.reset()

@@ -376,10 +376,14 @@ def create_default_config() -> AppConfig:
     """Create a default configuration for CS2."""
     config = AppConfig()
 
-    # Set up OBS grabber options
-    config.grabber_options = {
-        "device_index": config.obs.device_index,
-        "device_name": config.obs.device_name,
-    }
+    # Only OBS Virtual Camera needs these; passing them regardless of
+    # grabber_type used to work by accident (MSSGrabber.initialize(**kwargs)
+    # silently ignores unknown kwargs) but was misleading and would break
+    # against a grabber that validates its kwargs.
+    if config.grabber_type == "obs_vc":
+        config.grabber_options = {
+            "device_index": config.obs.device_index,
+            "device_name": config.obs.device_name,
+        }
 
     return config

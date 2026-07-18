@@ -90,7 +90,8 @@ class OneEuroFilter:
             dt = 1.0 / 60.0
         else:
             dt = max(t - self._last_time, 1e-6)
-        self._last_time = t
+        if t is not None:
+            self._last_time = t
 
         prev_x = self._x_filt.last_value
         dx = 0.0 if prev_x is None else (x - prev_x) / dt

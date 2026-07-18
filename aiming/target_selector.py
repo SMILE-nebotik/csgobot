@@ -86,6 +86,7 @@ class TargetSelector:
         self.screen = screen
         self._center_x = screen.width / 2
         self._center_y = screen.height / 2
+        self._last_target_center: Optional[Tuple[float, float]] = None
 
     def _is_enemy(self, class_name: str) -> bool:
         """Check if a class is an enemy based on current team."""
@@ -216,7 +217,7 @@ class TargetSelector:
         # boxes), still switch between them as prefer_head dictates - the
         # old logic locked onto whichever box it grabbed first and never
         # switched.
-        if getattr(self, '_last_target_center', None) is not None:
+        if self._last_target_center is not None:
             last_x, last_y = self._last_target_center
             near = [
                 t for t in enemies
