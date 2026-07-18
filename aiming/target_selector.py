@@ -3,7 +3,7 @@ Target Selection and Prioritization module
 """
 
 from dataclasses import dataclass
-from math import sqrt
+from math import sqrt, hypot
 from typing import List, Dict, Any, Optional, Tuple
 
 from config import AimConfig, CaptureRegion
@@ -66,6 +66,13 @@ class TargetSelector:
     # Head class identifiers
     HEAD_CLASSES = {"ch", "th"}  # CT head, T head
     HEAD_CLASS_IDS = {1, 3}
+
+    # How close (pixels) a detection must be to last frame's target to be
+    # considered "the same engagement". Must be large enough to span from
+    # a body's bbox center up to that same enemy's head, so that once
+    # we're locked onto a body we can still upgrade to the head - the head
+    # and body are separate detections at different heights.
+    STICKY_RADIUS = 130.0
 
     def __init__(self, aim_config: AimConfig, screen: CaptureRegion):
         """
@@ -167,6 +174,7 @@ class TargetSelector:
         self,
         detections: Dict[str, List[Dict]],
         max_distance: Optional[float] = None,
+        prefer_head: bool = True,
     ) -> Optional[Target]:
         """
         Select the best target from detections.
@@ -174,12 +182,18 @@ class TargetSelector:
         Priority:
         1. Filter to enemies only
         2. Filter by max distance (if specified)
-        3. If prioritize_heads: prefer heads within reasonable distance
+        3. If prioritize_heads and prefer_head: prefer heads within reasonable distance
         4. Select nearest target
 
         Args:
             detections: Dict of class_name -> list of detection dicts
             max_distance: Maximum distance from crosshair (pixels)
+            prefer_head: Whether to prefer the head box for the engaged
+                enemy right now. False forces the body box instead (e.g.
+                mid-spray, once recoil/spread makes a head shot unlikely) -
+                the sticky radius is wide enough to span the same enemy's
+                body<->head boxes, so this switches within the same
+                engagement rather than losing the lock.
 
         Returns:
             Best Target or None if no valid targets
@@ -196,37 +210,47 @@ class TargetSelector:
         if not enemies:
             return None
 
-        # Sticky Targeting logic:
-        # Check if we were already shooting someone.
-        if hasattr(self, '_last_target_center') and self._last_target_center is not None:
-            # Look for an enemy near the last known center
+        # Sticky targeting: keep engaging the same enemy across frames to
+        # avoid flip-flopping between people. But among the detections
+        # belonging to that engagement (its body AND its head are separate
+        # boxes), still switch between them as prefer_head dictates - the
+        # old logic locked onto whichever box it grabbed first and never
+        # switched.
+        if getattr(self, '_last_target_center', None) is not None:
             last_x, last_y = self._last_target_center
-            for t in enemies:
-                t_x, t_y = t.center
-                # If the center of the bounding box is within 50 pixels of the last frame's target
-                if sqrt((t_x - last_x)**2 + (t_y - last_y)**2) < 50:
-                    self._last_target_center = t.center
-                    return t
+            near = [
+                t for t in enemies
+                if hypot(t.center[0] - last_x, t.center[1] - last_y) < self.STICKY_RADIUS
+            ]
+            if near:
+                chosen = self._pick_preferring_head(near, prefer_head)
+                self._last_target_center = chosen.center
+                return chosen
 
-        # If prioritizing heads, check if any heads are close enough
-        if self.config.prioritize_heads:
-            heads = [t for t in enemies if t.is_head]
+        # Fresh acquisition: prefer the nearest head outright if we're
+        # prioritizing heads and any head is in range, else nearest enemy.
+        chosen = self._pick_preferring_head(enemies, prefer_head)
+        self._last_target_center = chosen.center
+        return chosen
 
-            if heads:
-                # Get nearest head
-                nearest_head = min(heads, key=lambda t: t.distance)
-                nearest_body = min(enemies, key=lambda t: t.distance)
+    def _pick_preferring_head(self, candidates: List[Target], prefer_head: bool = True) -> Target:
+        """Pick the nearest head among candidates if head-priority is on
+        and any head is present; if prefer_head is False, explicitly avoid
+        the head and take the nearest body instead (not just "stop
+        boosting the head" - a head box can still be geometrically closer
+        to the crosshair than the body box, so merely removing the
+        preference wouldn't reliably switch away from it)."""
+        if prefer_head:
+            if self.config.prioritize_heads:
+                heads = [t for t in candidates if t.is_head]
+                if heads:
+                    return min(heads, key=lambda t: t.distance)
+            return min(candidates, key=lambda t: t.distance)
 
-                # Prefer head if it's not too much further than nearest target
-                # (within 1.5x the distance of nearest target)
-                if nearest_head.distance <= nearest_body.distance * 1.5:
-                    self._last_target_center = nearest_head.center
-                    return nearest_head
-
-        # Return nearest target
-        best_target = min(enemies, key=lambda t: t.distance)
-        self._last_target_center = best_target.center
-        return best_target
+        bodies = [t for t in candidates if not t.is_head]
+        if bodies:
+            return min(bodies, key=lambda t: t.distance)
+        return min(candidates, key=lambda t: t.distance)  # only a head detected, no choice
 
     def select_all_sorted(
         self,

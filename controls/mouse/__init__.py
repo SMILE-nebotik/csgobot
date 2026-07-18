@@ -40,6 +40,7 @@ def _ensure_controls_loaded():
     _try_load("pyautogui", "controls.mouse.pyautogui_mouse", "PyAutoGUIMouseControls")
     _try_load("pydirectinput", "controls.mouse.pydirectinput_mouse", "PyDirectInputMouseControls")
     _try_load("pynput", "controls.mouse.pynput_mouse", "PynputMouseControls")
+    _try_load("xtest_relative", "controls.mouse.xtest_relative_mouse", "XTestRelativeMouseControls")
 
 
 __all__ = [

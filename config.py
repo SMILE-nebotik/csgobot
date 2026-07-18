@@ -50,8 +50,24 @@ class FOVConfig:
     """Field of View and mouse sensitivity configuration."""
     horizontal: float = 106.26
     vertical: float = 73.74
+
+    # x360 = mouse units for a full 360 deg turn = 360 / (0.022 * sensitivity).
+    # Current value is for in-game sensitivity 1.0 (360 / (0.022*1.0) =
+    # 16364). If you change your sensitivity, recompute this (or run
+    # tools/calibrate_x360.py --sensitivity <value>) - getting this wrong
+    # is the single biggest cause of aim falling short of (or overshooting
+    # past) targets.
     x360: int = 16364
     sensitivity: float = 1.0
+
+    # Empirical correction for the angle->mouse-units conversion (see
+    # tools/calibrate_sensitivity_curve.py). None for now - the polynomial
+    # previously measured here was fit at x360=40909 (sensitivity 0.4);
+    # the actual raw-unit magnitude sent for a given angle scales with
+    # x360, so that fit doesn't carry over to sensitivity 1.0. Re-run
+    # calibration at the new x360 if you want this correction back:
+    #   python tools/calibrate_sensitivity_curve.py --x360 16364
+    correction_poly: Optional[List[float]] = None
 
     def __post_init__(self):
         if not (0.1 < self.horizontal < 179.9):
@@ -70,7 +86,14 @@ class FOVConfig:
 class DetectorConfig:
     """Object detection configuration."""
     type: DetectorType = DetectorType.YOLOV8
-    weights_path: str = "./yolov8/best.pt"
+
+    # cs2_yolov8s_640.pt (the smaller CS2-specific model), used directly
+    # from its .pt weights - measured faster on this machine than the
+    # bigger yolov8m .onnx export via ONNX Runtime's CUDA provider (no
+    # TensorRT installed). detectors/yolov8.py passes the real captured
+    # frame's own height/width as imgsz for .pt models, so this runs at
+    # full capture resolution, not squashed to a 640 square.
+    weights_path: str = "./yolov8/cs2_yolov8s_640.pt"
     confidence_threshold: float = 0.7
     iou_threshold: float = 0.2
 
@@ -98,27 +121,116 @@ class RecoilConfig:
 class AimConfig:
     """Aiming behavior configuration."""
     # Team settings
-    current_team: Team = Team.CT
+    current_team: Team = Team.ALL
 
     # Target priority
     prioritize_heads: bool = True
 
-    # Distance thresholds (in pixels from screen center)
-    max_assist_distance: int = 300  # Max distance to engage target
-    min_shoot_distance: int = 50    # Min distance for auto-shoot
+    # Beyond this pixel distance, always go for the body instead of the
+    # head, regardless of tap_burst_ms/burst timing - a head shot at range
+    # is unrealistic anyway (tiny hitbox + whatever aim error remains at
+    # distance), so just take the bigger, more reliable hitbox. Simple
+    # fixed threshold for now - see TASKS.md for a smarter version (e.g.
+    # scaled by actual angular hitbox size instead of a flat pixel number).
+    head_max_distance: float = 220.0
+
+    # Max pixel distance (from crosshair, in the captured region) to a
+    # target the bot will actively engage. This is the main guard against
+    # "flies across the screen": too high and it will lock onto ANY
+    # detected bot anywhere in view, so the moment your close target is
+    # gone it turns to whatever's nearest - possibly far to one side. Bots
+    # farther than this still get DETECTED (you'll see a box on them in
+    # the preview) - they just won't be engaged. Now that capture is full-
+    # screen, x360/smoothing/the mouse backend are all fixed, raised this
+    # from 250 so it actually goes for what it can already see further
+    # out; raise further if it's still ignoring visible, farther bots.
+    max_assist_distance: int = 1000
 
     # Confidence thresholds for auto-shoot
     head_confidence: float = 0.8
     body_confidence: float = 0.7
 
-    # Smoothing (1.0 = instant, higher = slower)
-    smoothing_factor: float = 1.0
+    # Smoothing (1.0 = try to reach the target in a single frame - snappy
+    # but flings on any sensitivity error or mouse acceleration; higher =
+    # approach over several frames, each moving 1/smoothing_factor of the
+    # remaining distance - still a fast geometric convergence, not a slow
+    # crawl, just gentler). 4.0 was too slow in practice - it also delays
+    # auto-shoot, since the aim has to close to within shoot_start_distance
+    # before firing even starts. Lowered for a snappier lock. Raise toward
+    # 3-4 if it feels twitchy/overshoots; lower toward 1.0 for max speed.
+    smoothing_factor: float = 1.5
 
-    dead_zone: float = 5.0
+    # Smoothing to use instead of smoothing_factor while actively firing.
+    # A locked, actively-shot target needs to correct FAST to keep up with
+    # weapon recoil kicking the view every shot - the gentler
+    # smoothing_factor that avoids overshoot on a fresh, possibly-large
+    # acquisition move is exactly what makes the aim lag behind (and drift
+    # up/off) during a sustained spray. None = always use smoothing_factor.
+    shooting_smoothing_factor: Optional[float] = 1.1
+
+    # One Euro Filter on target position (applied before angle/mouse
+    # conversion) to remove detection-noise jitter without adding lag on
+    # fast target motion. See aiming/one_euro_filter.py.
+    # - filter_min_cutoff: lower = smoother on a near-stationary target,
+    #   but more initial lag. Raise if aim feels "stuck"/sluggish overall.
+    # - filter_beta: higher = tracks a moving target with less lag (a bit
+    #   more residual jitter). Raise if the crosshair trails behind/next
+    #   to moving targets instead of landing on them, especially at range
+    #   where the hitbox is small enough that any lag misses it.
+    filter_min_cutoff: float = 1.0
+    filter_beta: float = 0.5
+    filter_dcutoff: float = 1.0
+
+    # Optional lead compensation for capture+inference pipeline latency:
+    # aim_point += filtered_velocity * prediction_lead_ms / 1000.
+    # 0 = disabled (no prediction, just filtered position). It amplifies
+    # detection jitter into sideways aim error and can overshoot on a
+    # velocity spike, so only turn it on (try 10-20) if the aim clearly
+    # trails moving targets - max_prediction_px bounds how far it can ever
+    # shove the aim in one frame.
+    prediction_lead_ms: float = 0.0
+
+    # Lead used instead of prediction_lead_ms while actively firing. Even
+    # with shooting_smoothing_factor near 1.0 (max reactivity), there's
+    # still ~1 frame of capture+inference latency the tracking is always
+    # chasing - during a sustained spray that shows up as consistently
+    # landing a bit high/behind where recoil just kicked the view, since
+    # smoothing alone can't correct for delay it hasn't measured yet. A
+    # small lead here uses the filter's own velocity estimate (which
+    # during a spray mostly reflects the recoil kick itself) to aim
+    # slightly ahead of it. Safe to enable here specifically (unlike
+    # prediction_lead_ms during acquisition) because the target-switch
+    # guard already skips it right after a fresh lock. None = use
+    # prediction_lead_ms (0, i.e. off) while shooting too.
+    shooting_prediction_lead_ms: Optional[float] = 15.0
+
+    max_prediction_px: float = 25.0
+
+    dead_zone: float = 0.0
     one_shot: bool = False
 
+    # How long (ms) into a continuous trigger-hold to keep aiming at the
+    # head. Weapon spread grows the longer you hold fire, so a head shot
+    # is realistic only for roughly the first bullet(s) of a burst -
+    # holding fire longer while still aiming at the head just whiffs past
+    # the small hitbox as spread widens. Past this many ms since the mouse
+    # went down, aim switches to the body (much more forgiving hitbox)
+    # for the rest of that hold; releasing and re-engaging resets it, so
+    # a fresh tap/burst again gets the head first. Lower this if it's
+    # still whiffing past the head early in a burst; raise it for weapons
+    # you control well.
+    tap_burst_ms: float = 150.0
+
     # Auto-shoot settings
-    auto_shoot: bool = False
+    auto_shoot: bool = True
+
+    # Auto-shoot hysteresis: start firing once the aim is within
+    # shoot_start_distance of the target, and keep firing until it drifts
+    # past shoot_release_distance. The gap stops the rapid start/stop
+    # flicker you get from a single threshold when the aim wobbles right
+    # around it on a moving target.
+    shoot_start_distance: float = 15.0
+    shoot_release_distance: float = 35.0
 
     # Recoil compensation
     recoil: RecoilConfig = field(default_factory=RecoilConfig)
@@ -164,13 +276,44 @@ class AppConfig:
     """Main application configuration."""
     window_title: str = "Counter-Strike 2"
 
-    # Grabber settings
-    grabber_type: str = "obs_vc"  # or "mss", "dxcam", etc.
+    # Grabber settings.
+    # Options: "mss" (cross-platform, what we use here), "obs_vc" (OBS
+    # Virtual Camera, needs OBS set up), "dxcam"/"dxcam_capture"/"win32"
+    # (Windows only).
+    grabber_type: str = "mss"
     grabber_options: Dict[str, Any] = field(default_factory=dict)
 
     # Sub-configurations
     capture_region: CaptureRegion = field(default_factory=CaptureRegion)
-    border_offsets: Tuple[int, int, int, int] = (8, 30, 16, 39)  # CS2 window borders
+
+    # Border to strip off the raw window rect: (left, top, right, bottom).
+    # (0,0,0,0) is correct for CS2 running fullscreen/borderless on Linux -
+    # xdotool already reports exactly the game's rendered surface with no
+    # window-manager chrome to strip. Nonzero, asymmetric values (like the
+    # (8,30,16,39) sized for a *windowed* game on Windows) shift the
+    # assumed screen center away from where the crosshair actually
+    # renders - a small, constant error that a close/big target's hitbox
+    # absorbs but a small/far one doesn't, which looks exactly like "aim
+    # never quite finishes" (as opposed to noise, which the position
+    # filter already handles). To check: enable the preview window and
+    # see if CS2's own crosshair sits exactly in the center of the
+    # captured frame; if it's off in the direction aim tends to miss,
+    # adjust these numbers.
+    border_offsets: Tuple[int, int, int, int] = (0, 0, 0, 0)
+
+    # Full CS2 window rect, used only for FOV focal-length/center math
+    # (FOVMouseMovement). `capture_region` is what's actually grabbed and
+    # fed to the detector/target selector, and may be a smaller ROI
+    # centered inside this window - see derive_capture_roi().
+    game_window_region: CaptureRegion = field(default_factory=CaptureRegion)
+
+    # Size of the region actually captured/detected on, centered inside
+    # game_window_region. None = capture the full window - with a light
+    # enough model (see DetectorConfig) this covers the whole screen while
+    # staying well above the ~23-30fps this project started at. Set to a
+    # fixed (w, h) tuple instead if you'd rather trade field of view for
+    # more FPS headroom.
+    capture_roi_size: Optional[Tuple[int, int]] = None
 
     obs: Optional[OBSConfig] = field(default_factory=OBSConfig)
     fov: FOVConfig = field(default_factory=FOVConfig)
@@ -195,6 +338,37 @@ def adjust_region_to_multiple(region: CaptureRegion, multiple: int = 32) -> Capt
         top=region.top,
         width=round_to_multiple(region.width, multiple),
         height=round_to_multiple(region.height, multiple),
+    )
+
+
+def derive_capture_roi(
+    window_region: CaptureRegion,
+    roi_size: Optional[Tuple[int, int]],
+) -> CaptureRegion:
+    """
+    Derive the region to actually capture: a crop of `roi_size` centered
+    inside `window_region` (in absolute screen coordinates), or the full
+    window region unchanged if `roi_size` is None.
+
+    The crop is centered on the same point as the window itself, which is
+    where CS2's crosshair sits by default - so the FOV math in
+    FOVMouseMovement (built from `window_region`) stays valid: a target's
+    local coordinates in the cropped capture just need
+    `(window_region.width - roi.width) / 2` (and same for y) added back
+    to land in the window's own coordinate space.
+    """
+    if roi_size is None:
+        return window_region
+
+    roi_w, roi_h = roi_size
+    offset_x = (window_region.width - roi_w) / 2
+    offset_y = (window_region.height - roi_h) / 2
+
+    return CaptureRegion(
+        left=int(window_region.left + offset_x),
+        top=int(window_region.top + offset_y),
+        width=roi_w,
+        height=roi_h,
     )
 
 

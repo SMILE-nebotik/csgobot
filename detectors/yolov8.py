@@ -110,11 +110,21 @@ class YOLOv8Detector(BaseDetector):
             "conf": self.confidence_threshold,
             "iou": self.iou_threshold,
         }
-        
+
+        # Compiled models (ONNX/TensorRT) have a fixed input shape baked
+        # into the graph and Ultralytics matches it automatically. A .pt
+        # model has no such fixed shape - without an explicit imgsz here,
+        # Ultralytics silently defaults to a 640 square, downscaling
+        # (and squashing the aspect ratio of) whatever capture size is
+        # actually configured. Pass the real frame shape so a .pt model
+        # runs at full resolution too.
+        if not self.is_compiled:
+            predict_kwargs["imgsz"] = (image.shape[0], image.shape[1])
+
         # TensorRT/ONNX engines are already quantized, don't pass quantize arg
         if self.half_precision and not self.is_compiled:
             predict_kwargs["quantize"] = "fp16"
-            
+
         # ONNX models require device to be passed in predict_kwargs
         if self.is_compiled:
             predict_kwargs["device"] = 0 if self.device == "cuda" else "cpu"

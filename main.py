@@ -9,6 +9,7 @@ import multiprocessing
 import signal
 import sys
 import time
+from math import hypot
 
 import cv2
 import keyboard
@@ -19,15 +20,29 @@ from config import (
     Team,
     create_default_config,
     adjust_region_to_multiple,
+    derive_capture_roi,
 )
 
 from grabbers import get_grabber
 from controls.mouse import get_mouse_controls
 from utils.fps import FPSCounter
-from utils.win32 import get_window_rect
+from utils.window import get_window_rect_safe
+from utils.shared_frame import (
+    SharedFrameBuffer,
+    SharedFrameHandle,
+    create_shared_frame_handle,
+    unlink_shared_frame_handle,
+)
 
 from detectors import YOLOv8Detector
 from aiming import FOVMouseMovement, TargetSelector
+from aiming.one_euro_filter import OneEuroFilter2D
+
+# Pixel jump in a target's aim point (frame to frame) large enough that we
+# treat it as a different target rather than the same one moving/jittering -
+# the position filter is reset so it doesn't smear the aim from the old
+# target toward the new one.
+TARGET_SWITCH_RESET_DISTANCE = 80.0
 
 # Logging setup
 logging.basicConfig(
@@ -49,7 +64,16 @@ class CS2Bot:
         # Multiprocessing primitives
         self.stop_event = multiprocessing.Event()
         self.activated = multiprocessing.Event()
-        self.frame_queue = multiprocessing.Queue()
+
+        # Zero-copy shared-memory hand-off for grab -> detection (the
+        # FPS-critical hop); preview is not latency-sensitive so it keeps
+        # using a plain Queue.
+        frame_shape = (
+            config.capture_region.height,
+            config.capture_region.width,
+            4,  # BGRA, matches mss's output format
+        )
+        self.frame_handle, self._frame_shms = create_shared_frame_handle(frame_shape)
         self.preview_queue = multiprocessing.Queue()
 
         # Shared state (using Manager for cross-process access)
@@ -120,13 +144,13 @@ class CS2Bot:
         self.processes = [
             multiprocessing.Process(
                 target=grab_process,
-                args=(self.frame_queue, self.stop_event, self.config),
+                args=(self.frame_handle, self.stop_event, self.config),
                 name="GrabProcess",
             ),
             multiprocessing.Process(
                 target=detection_process,
                 args=(
-                    self.frame_queue,
+                    self.frame_handle,
                     self.preview_queue,
                     self.stop_event,
                     self.activated,
@@ -176,12 +200,14 @@ class CS2Bot:
             if p.is_alive():
                 p.terminate()
 
+        unlink_shared_frame_handle(self._frame_shms)
+
         logger.info("Shutdown complete")
         return 0
 
 
 def grab_process(
-    queue: multiprocessing.Queue,
+    frame_handle: SharedFrameHandle,
     stop_event: multiprocessing.Event,
     config: AppConfig,
 ) -> None:
@@ -198,7 +224,9 @@ def grab_process(
         stop_event.set()
         return
 
+    frame_buf = SharedFrameBuffer(frame_handle)
     grab_area = config.capture_region.to_dict()
+    expected_shape = frame_handle.shape
 
     while not stop_event.is_set():
         try:
@@ -206,26 +234,29 @@ def grab_process(
             if img is None:
                 continue
 
-            # drop old frames, keep only latest
-            while not queue.empty():
-                try:
-                    queue.get_nowait()
-                except Exception:
-                    break
+            if img.shape != expected_shape:
+                logger.error(
+                    f"Grabber returned shape {img.shape}, expected {expected_shape} "
+                    f"(grabber_type={config.grabber_type!r} - only BGRA/mss-shaped output "
+                    f"is supported by the shared frame buffer)"
+                )
+                stop_event.set()
+                break
 
-            queue.put_nowait(img)
+            frame_buf.write(img)
 
         except Exception as e:
             logger.error(f"Capture error: {e}")
             stop_event.set()
             break
 
+    frame_buf.close()
     grabber.cleanup()
     logger.info("Stopped")
 
 
 def detection_process(
-    frame_queue: multiprocessing.Queue,
+    frame_handle: SharedFrameHandle,
     preview_queue: multiprocessing.Queue,
     stop_event: multiprocessing.Event,
     activated: multiprocessing.Event,
@@ -258,9 +289,14 @@ def detection_process(
         stop_event.set()
         return
 
-    # Initialize aiming components
+    # Initialize aiming components.
+    # fov_mouse is built from the full game window - its focal length/center
+    # math assumes the frame it's given spans the full rendered FOV. The
+    # detector/target_selector instead work on whatever is actually
+    # captured (config.capture_region), which may be a smaller ROI centered
+    # inside that window - see the offset_x/offset_y translation below.
     fov_mouse = FOVMouseMovement(
-        screen=config.capture_region,
+        screen=config.game_window_region,
         fov=config.fov,
     )
 
@@ -269,12 +305,53 @@ def detection_process(
         screen=config.capture_region,
     )
 
-    # Initialize mouse control (auto-detect best available)
+    position_filter = OneEuroFilter2D(
+        min_cutoff=config.aim.filter_min_cutoff,
+        beta=config.aim.filter_beta,
+        d_cutoff=config.aim.filter_dcutoff,
+    )
+    last_aim_point = None
+
+    # Constant translation from capture_region-local coordinates to
+    # game_window_region-local coordinates. Computed from the actual
+    # top-left corners (both are absolute screen coords) so it stays exact
+    # even after each region is independently rounded to a multiple of 32.
+    offset_x = config.capture_region.left - config.game_window_region.left
+    offset_y = config.capture_region.top - config.game_window_region.top
+
+    # Safety clamp: since the ROI is centered on the window, every one of
+    # its corners is equidistant from the crosshair - so no genuine
+    # detection inside it can ever produce an angular offset bigger than
+    # what its own half-width/half-height correspond to. A proposed move
+    # larger than that is geometrically impossible from a real detection
+    # (a target-switch/false-detection glitch when many targets are on
+    # screen, most likely) and gets clamped instead of sent to the mouse
+    # at full strength.
+    max_angle_x, _ = fov_mouse.screen_to_angle(
+        offset_x + config.capture_region.width, offset_y + config.capture_region.height / 2
+    )
+    _, max_angle_y = fov_mouse.screen_to_angle(
+        offset_x + config.capture_region.width / 2, offset_y + config.capture_region.height
+    )
+    max_mouse_x, _ = fov_mouse.angle_to_mouse(abs(max_angle_x), 0.0)
+    _, max_mouse_y = fov_mouse.angle_to_mouse(0.0, abs(max_angle_y))
+    max_mouse_x *= 1.5  # headroom for smoothing/correction_poly scaling
+    max_mouse_y *= 1.5
+
+    # Initialize mouse control (auto-detect best available).
+    # xtest_relative first: unlike pynput/pyautogui (which read the
+    # absolute cursor position and warp to a new absolute position - a
+    # move that the X server clamps at screen edges, silently eating
+    # moves in whichever direction is already pinned), it injects a
+    # genuinely relative XTest motion event that a raw-input game reads
+    # correctly regardless of where the cursor position saturates.
     mouse_backend = None
     from controls.mouse import list_mouse_controls
     available = list_mouse_controls()
 
-    if "pynput" in available:
+    if "xtest_relative" in available:
+        mouse_backend = "xtest_relative"
+    elif "pynput" in available:
         mouse_backend = "pynput"
     elif "pyautogui" in available:
         mouse_backend = "pyautogui"
@@ -293,13 +370,25 @@ def detection_process(
         stop_event.set()
         return
 
+    frame_buf = SharedFrameBuffer(frame_handle)
     fps = FPSCounter()
+    is_shooting = False  # Track if mouse button is currently pressed
+    shot_burst_start = None  # perf_counter() when the current trigger-hold began
 
     while not stop_event.is_set():
-        try:
-            img = frame_queue.get(timeout=0.01)
-        except Exception:
+        img = frame_buf.read(timeout=0.01)
+        if img is None:
             continue
+
+        was_shooting = is_shooting
+
+        # Once a trigger-hold has run long enough that spread makes a head
+        # shot unrealistic, switch aim to the body for the rest of it - see
+        # AimConfig.tap_burst_ms.
+        prefer_head_now = True
+        if shot_burst_start is not None:
+            burst_ms = (time.perf_counter() - shot_burst_start) * 1000.0
+            prefer_head_now = burst_ms < config.aim.tap_burst_ms
 
         # Update team from shared state
         current_team_str = shared_state.get("team", "ct")
@@ -314,32 +403,107 @@ def detection_process(
             target = target_selector.select_best_target(
                 detections,
                 max_distance=config.aim.max_assist_distance,
+                prefer_head=prefer_head_now,
             )
+            # A head shot at range is unrealistic regardless of burst
+            # timing - if the pick came back as a far head, redo the
+            # selection forcing body (the sticky radius still re-locks
+            # onto the same enemy's body box, not a fresh target).
+            if target is not None and target.is_head and target.distance > config.aim.head_max_distance:
+                target = target_selector.select_best_target(
+                    detections,
+                    max_distance=config.aim.max_assist_distance,
+                    prefer_head=False,
+                )
+            if target is not None:
+                logger.debug(f"Target acquired: is_head={target.is_head}, confidence={target.confidence:.2f}, pos=({target.aim_x:.1f}, {target.aim_y:.1f})")
         else:
             # Clear sticky targeting state if we release the aim key
             if hasattr(target_selector, '_last_target_center'):
                 target_selector._last_target_center = None
             target = None
-            
+            last_aim_point = None
+            position_filter.reset()
+            # Release mouse button if was shooting
+            if is_shooting:
+                mouse.release()
+                is_shooting = False
+                logger.info("Stopped shooting (deactivated)")
+
         if target is not None:
-                aim_result = fov_mouse.get_move(
-                    target.aim_x,
-                    target.aim_y,
-                    smoothing=config.aim.smoothing_factor,
+                # A big jump vs. last frame means this is a different
+                # target, not the same one moving/jittering - reset the
+                # filter so it snaps to the new target instead of easing
+                # toward it from the old aim point.
+                switched = last_aim_point is None or hypot(
+                    target.aim_x - last_aim_point[0], target.aim_y - last_aim_point[1]
+                ) > TARGET_SWITCH_RESET_DISTANCE
+                if switched:
+                    position_filter.reset()
+                last_aim_point = (target.aim_x, target.aim_y)
+
+                filtered_x, filtered_y = position_filter.filter(
+                    target.aim_x, target.aim_y, time.perf_counter()
                 )
+
+                # Translate from capture ROI-local coordinates into the
+                # full game-window coordinates fov_mouse expects.
+                full_x = filtered_x + offset_x
+                full_y = filtered_y + offset_y
+
+                # Lead the target by its filtered velocity to counter
+                # pipeline latency. Skip it on the frame we just switched
+                # targets (the filter's velocity estimate is meaningless
+                # right after a reset - it would read the switch itself as
+                # enormous speed) and clamp the contribution so ordinary
+                # detection jitter can't fling the aim sideways.
+                active_prediction_lead_ms = config.aim.prediction_lead_ms
+                if is_shooting and config.aim.shooting_prediction_lead_ms is not None:
+                    active_prediction_lead_ms = config.aim.shooting_prediction_lead_ms
+
+                if active_prediction_lead_ms > 0 and not switched:
+                    vx, vy = position_filter.velocity
+                    lead_s = active_prediction_lead_ms / 1000.0
+                    cap = config.aim.max_prediction_px
+                    full_x += max(-cap, min(cap, vx * lead_s))
+                    full_y += max(-cap, min(cap, vy * lead_s))
+
+                active_smoothing = config.aim.smoothing_factor
+                if is_shooting and config.aim.shooting_smoothing_factor is not None:
+                    active_smoothing = config.aim.shooting_smoothing_factor
+
+                aim_result = fov_mouse.get_move(
+                    full_x,
+                    full_y,
+                    smoothing=active_smoothing,
+                )
+
+                clamped_x = max(-max_mouse_x, min(max_mouse_x, aim_result.mouse_x))
+                clamped_y = max(-max_mouse_y, min(max_mouse_y, aim_result.mouse_y))
+                if clamped_x != aim_result.mouse_x or clamped_y != aim_result.mouse_y:
+                    logger.warning(
+                        f"Clamped implausible move ({aim_result.mouse_x},{aim_result.mouse_y}) "
+                        f"-> ({int(clamped_x)},{int(clamped_y)})"
+                    )
+                    aim_result.mouse_x = int(clamped_x)
+                    aim_result.mouse_y = int(clamped_y)
 
                 # only move if outside dead zone
                 if aim_result.pixel_distance > config.aim.dead_zone:
                     mouse.move_relative(aim_result.mouse_x, aim_result.mouse_y)
-
+                    logger.debug(f"Aiming: distance={aim_result.pixel_distance:.1f}px, move=({aim_result.mouse_x:.1f}, {aim_result.mouse_y:.1f})")
                     # Note: Removed one_shot clear here so it tracks continuously
                     pass
 
-                # Auto-shoot if enabled and aimed close enough
+                # Auto-shoot if enabled and aimed close enough.
+                # Hysteresis: use a tight distance to START firing but a
+                # looser one to KEEP firing, so small aim wobble around the
+                # threshold doesn't spam start/stop every frame.
                 if config.aim.auto_shoot:
-                    # Check if we're close enough to target (within dead zone or small distance)
-                    shoot_threshold = max(config.aim.dead_zone, 15.0)  # At least 15px threshold
-                    if aim_result.pixel_distance <= shoot_threshold:
+                    start_threshold = max(config.aim.dead_zone, config.aim.shoot_start_distance)
+                    release_threshold = max(start_threshold, config.aim.shoot_release_distance)
+                    active_threshold = release_threshold if is_shooting else start_threshold
+                    if aim_result.pixel_distance <= active_threshold:
                         # Check confidence requirements
                         should_shoot = False
                         if target.is_head and target.confidence >= config.aim.head_confidence:
@@ -347,10 +511,24 @@ def detection_process(
                         elif not target.is_head and target.confidence >= config.aim.body_confidence:
                             should_shoot = True
 
-                        if should_shoot:
-                            mouse.click()
+                        if should_shoot and not is_shooting:
+                            mouse.press()
+                            is_shooting = True
+                            logger.info(f"Started shooting! Target: {'HEAD' if target.is_head else 'BODY'}, confidence={target.confidence:.2f}")
+                    else:
+                        # Too far, release if was shooting
+                        if is_shooting:
+                            mouse.release()
+                            is_shooting = False
+                            logger.info(f"Stopped shooting (target too far: {aim_result.pixel_distance:.1f}px)")
+                else:
+                    # Auto-shoot disabled, release if was shooting
+                    if is_shooting:
+                        mouse.release()
+                        is_shooting = False
+                        logger.info("Stopped shooting (auto-shoot disabled)")
 
-                # draw aim point on preview
+                # draw aim point on preview (only valid when we have a target)
                 if config.preview.enabled:
                     detector.draw_aim_point(
                         img,
@@ -358,6 +536,18 @@ def detection_process(
                         target.aim_y,
                         color=(0, 255, 0),
                     )
+        else:
+            # No target, release if was shooting
+            if is_shooting:
+                mouse.release()
+                is_shooting = False
+                logger.info("Stopped shooting (target lost)")
+
+        # Track when the current trigger-hold started (for tap_burst_ms)
+        if is_shooting and not was_shooting:
+            shot_burst_start = time.perf_counter()
+        elif not is_shooting:
+            shot_burst_start = None
 
         # Update FPS
         current_fps = fps()
@@ -435,29 +625,47 @@ def preview_process(
 
 
 def main() -> int:
-    """Main entry point."""
-    # Create configuration
+    """
+    Main entry point. All settings live in config.py (create_default_config())
+    - edit AimConfig/FOVConfig/DetectorConfig/AppConfig there, not here.
+    """
     config = create_default_config()
 
-    # Try to get window rect
+    # Find the CS2 window and derive the actual capture region from it.
+    # get_window_rect_safe auto-picks the right backend for this OS (Linux
+    # via xdotool, Windows via win32gui) and falls back to a sane default
+    # if the window can't be found instead of raising.
     try:
-        rect = get_window_rect(
+        rect = get_window_rect_safe(
             config.window_title,
             config.border_offsets,
+            fallback_region=(0, 0, 1920, 1080),
         )
-        config.capture_region = CaptureRegion(
-            left=rect[0],
-            top=rect[1],
-            width=rect[2],
-            height=rect[3],
+        config.game_window_region = adjust_region_to_multiple(
+            CaptureRegion(left=rect[0], top=rect[1], width=rect[2], height=rect[3]),
+            32,
         )
-        config.capture_region = adjust_region_to_multiple(config.capture_region, 32)
-        logger.info(f"Capture region: {config.capture_region}")
     except Exception as e:
         logger.warning(f"Could not get window rect: {e}")
-        logger.info("Using default capture region")
+        logger.info("Using default 1920x1080 game window region")
+        config.game_window_region = CaptureRegion()
 
-    # Create and run bot
+    config.capture_region = adjust_region_to_multiple(
+        derive_capture_roi(config.game_window_region, config.capture_roi_size),
+        32,
+    )
+    logger.info(f"Game window region: {config.game_window_region}")
+    logger.info(f"Capture region: {config.capture_region}")
+
+    logger.info("=" * 50)
+    logger.info("CS2 Bot Starting")
+    logger.info("=" * 50)
+    logger.info(f"Grabber: {config.grabber_type}")
+    logger.info(f"Weights: {config.detector.weights_path}")
+    logger.info(f"FOV: {config.fov.horizontal}° x {config.fov.vertical}°, x360: {config.fov.x360}")
+    logger.info(f"Team: {config.aim.current_team.value.upper()}")
+    logger.info("=" * 50)
+
     bot = CS2Bot(config)
     return bot.run()
 

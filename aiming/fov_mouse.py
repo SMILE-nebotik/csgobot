@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from math import atan, tan, radians, degrees, sqrt
 from typing import Tuple, Optional
 
+import numpy as np
+
 from config import FOVConfig, CaptureRegion
 
 
@@ -85,6 +87,16 @@ class FOVMouseMovement:
     def angle_to_mouse(self, angle_x: float, angle_y: float) -> Tuple[float, float]:
         mouse_x = angle_x * self._pixels_per_degree
         mouse_y = angle_y * self._pixels_per_degree
+
+        if self.fov.correction_poly:
+            # Empirical correction for the angle->mouse-units scaling
+            # (raw input / OS pointer scaling isn't part of the perspective
+            # projection model above). See tools/calibrate_sensitivity_curve.py.
+            angle_magnitude = sqrt(angle_x**2 + angle_y**2)
+            correction = np.polyval(self.fov.correction_poly, angle_magnitude)
+            mouse_x *= correction
+            mouse_y *= correction
+
         return mouse_x, mouse_y
 
     def get_move(
