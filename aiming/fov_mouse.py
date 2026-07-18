@@ -84,6 +84,15 @@ class FOVMouseMovement:
         angle_y = degrees(atan(offset_y / self._focal_y))
         return angle_x, angle_y
 
+    def angular_height(self, y1: float, y2: float) -> float:
+        """Angular size (degrees) a vertical pixel span subtends, using the
+        same perspective (atan) model as screen_to_angle - correct near FOV
+        edges, unlike a flat pixels-per-degree approximation. Used to judge
+        real hitbox size regardless of where on screen it sits."""
+        angle_top = degrees(atan((y1 - self._center_y) / self._focal_y))
+        angle_bottom = degrees(atan((y2 - self._center_y) / self._focal_y))
+        return abs(angle_bottom - angle_top)
+
     def angle_to_mouse(self, angle_x: float, angle_y: float) -> Tuple[float, float]:
         mouse_x = angle_x * self._pixels_per_degree
         mouse_y = angle_y * self._pixels_per_degree

@@ -87,13 +87,19 @@ class DetectorConfig:
     """Object detection configuration."""
     type: DetectorType = DetectorType.YOLOV8
 
-    # cs2_yolov8s_640.pt (the smaller CS2-specific model), used directly
-    # from its .pt weights - measured faster on this machine than the
-    # bigger yolov8m .onnx export via ONNX Runtime's CUDA provider (no
-    # TensorRT installed). detectors/yolov8.py passes the real captured
-    # frame's own height/width as imgsz for .pt models, so this runs at
-    # full capture resolution, not squashed to a 640 square.
-    weights_path: str = "./yolov8/cs2_yolov8s_640.pt"
+    # TensorRT engine (tools/export_tensorrt.py), fixed 640x640 FP16 input -
+    # noticeably faster inference than the plain .pt (see TASKS.md,
+    # 2026-07-19). Trade-off vs the .pt this replaced: a .pt model runs at
+    # the full captured frame's own resolution (detectors/yolov8.py passes
+    # the real height/width as imgsz), while this compiled engine has its
+    # input shape baked in at export time, so ultralytics letterboxes/
+    # downscales the full capture down to 640x640 before every inference -
+    # small/far targets get less detail than the old full-res .pt pass. If
+    # detection at range gets noticeably worse, either fall back to
+    # `./yolov8/cs2_yolov8s_640.pt`, or pair this with a real 640x640
+    # AppConfig.capture_roi_size crop (see TASKS.md) so the model actually
+    # sees native 640x640 content instead of a downscaled 1920x1080 frame.
+    weights_path: str = "./yolov8/cs2_yolov8s_640.engine"
     confidence_threshold: float = 0.7
     iou_threshold: float = 0.2
 
@@ -112,7 +118,12 @@ class DetectorConfig:
 @dataclass
 class RecoilConfig:
     """Recoil compensation configuration."""
-    enabled: bool = False
+    # Safe to default on: compensation only actually fires once a weapon is
+    # also picked via the cycle_weapon hotkey (ctrl+g, starts at "none") -
+    # this just removes "forgot to flip a config flag" as a reason it's not
+    # doing anything. Watch the preview overlay ("Weapon: ... (recoil ON)")
+    # to confirm it's actually live.
+    enabled: bool = True
     multiplier: float = 1.0  # Compensation strength (adjust for sensitivity)
     patterns_dir: str = "./patterns"
 
@@ -126,13 +137,14 @@ class AimConfig:
     # Target priority
     prioritize_heads: bool = True
 
-    # Beyond this pixel distance, always go for the body instead of the
-    # head, regardless of tap_burst_ms/burst timing - a head shot at range
-    # is unrealistic anyway (tiny hitbox + whatever aim error remains at
-    # distance), so just take the bigger, more reliable hitbox. Simple
-    # fixed threshold for now - see TASKS.md for a smarter version (e.g.
-    # scaled by actual angular hitbox size instead of a flat pixel number).
-    head_max_distance: float = 220.0
+    # Beyond this, always go for the body instead of the head, regardless of
+    # tap_burst_ms/burst timing. Angular (degrees), not flat pixels - a head
+    # hitbox subtends a smaller angle the farther the target really is
+    # in-game, independent of where it sits on screen (unlike distance-
+    # from-crosshair, which only measures how far the mouse has to travel).
+    # 2.0 is a rough starting point - tune by observing logged angular
+    # height at ranges where a headshot starts feeling unreliable.
+    head_min_angular_size: float = 2.0
 
     # Max pixel distance (from crosshair, in the captured region) to a
     # target the bot will actively engage. This is the main guard against
@@ -221,6 +233,14 @@ class AimConfig:
     # you control well.
     tap_burst_ms: float = 150.0
 
+    # Controlled burst fire: past this many ms of continuous holding, force
+    # a release for burst_pause_ms before allowing fire to resume - the same
+    # trigger discipline a real player uses to control spray, instead of
+    # relying entirely on recoil.multiplier being tuned exactly right. None
+    # = old behavior, hold until out of range/target lost.
+    burst_fire_ms: Optional[float] = 400.0
+    burst_pause_ms: float = 120.0
+
     # Auto-shoot settings
     auto_shoot: bool = True
 
@@ -259,6 +279,7 @@ class PreviewConfig:
     size: Tuple[int, int] = (1280, 720)
     show_fps: bool = True
     show_team: bool = True
+    show_weapon: bool = True
     paint_boxes: bool = True
     convert_rgb_to_bgr: bool = True
 
@@ -268,6 +289,7 @@ class HotkeyConfig:
     """Hotkey configuration."""
     activation: int = 58  # CAPS LOCK
     change_team: str = "ctrl+t"
+    cycle_weapon: str = "ctrl+g"
     exit: str = "ctrl+q"
 
 

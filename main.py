@@ -35,7 +35,7 @@ from utils.shared_frame import (
 )
 
 from detectors import YOLOv8Detector
-from aiming import FOVMouseMovement, TargetSelector
+from aiming import FOVMouseMovement, TargetSelector, RecoilManager
 from aiming.one_euro_filter import OneEuroFilter2D
 
 # Pixel jump in a target's aim point (frame to frame) large enough that we
@@ -43,6 +43,14 @@ from aiming.one_euro_filter import OneEuroFilter2D
 # the position filter is reset so it doesn't smear the aim from the old
 # target toward the new one.
 TARGET_SWITCH_RESET_DISTANCE = 80.0
+
+# Weapons with a loaded recoil pattern (patterns/<name>.csv), cycled through
+# by the cycle_weapon hotkey. "none" disables recoil compensation entirely.
+WEAPON_CYCLE = [
+    "none", "ak47", "aug", "bizon", "cz75", "famas", "galil", "m249",
+    "m4a1", "m4a4", "mac10", "mp5sd", "mp7", "mp9", "negev", "p90",
+    "sg553", "ump45",
+]
 
 # Logging setup
 logging.basicConfig(
@@ -80,6 +88,7 @@ class CS2Bot:
         self.manager = multiprocessing.Manager()
         self.shared_state = self.manager.dict({
             "team": config.aim.current_team.value,
+            "weapon": "none",
             "fps": 0.0,
         })
 
@@ -94,6 +103,10 @@ class CS2Bot:
         keyboard.add_hotkey(
             self.config.hotkeys.change_team,
             self._toggle_team,
+        )
+        keyboard.add_hotkey(
+            self.config.hotkeys.cycle_weapon,
+            self._cycle_weapon,
         )
         keyboard.add_hotkey(
             self.config.hotkeys.exit,
@@ -120,6 +133,13 @@ class CS2Bot:
             new_team = "ct"
         self.shared_state["team"] = new_team
         logger.info(f"Team changed to: {new_team.upper()}")
+
+    def _cycle_weapon(self) -> None:
+        """Cycle the active weapon (drives which recoil pattern is applied)."""
+        current = self.shared_state.get("weapon", "none")
+        new_weapon = WEAPON_CYCLE[(WEAPON_CYCLE.index(current) + 1) % len(WEAPON_CYCLE)]
+        self.shared_state["weapon"] = new_weapon
+        logger.info(f"Weapon changed to: {new_weapon.upper()}")
 
     def _shutdown(self, *args) -> None:
         """Signal shutdown."""
@@ -305,6 +325,16 @@ def detection_process(
         screen=config.capture_region,
     )
 
+    # Recoil compensation - patterns are loaded unconditionally (cheap), but
+    # actually applied only when config.aim.recoil.enabled and a weapon is
+    # selected via the cycle_weapon hotkey (shared_state["weapon"]).
+    recoil_manager = RecoilManager(patterns_dir=config.aim.recoil.patterns_dir)
+    for weapon_name in WEAPON_CYCLE:
+        if weapon_name != "none":
+            recoil_manager.load_pattern(weapon_name, f"{weapon_name}.csv")
+    recoil_manager.set_multiplier(config.aim.recoil.multiplier)
+    current_weapon = "none"
+
     position_filter = OneEuroFilter2D(
         min_cutoff=config.aim.filter_min_cutoff,
         beta=config.aim.filter_beta,
@@ -374,6 +404,7 @@ def detection_process(
     fps = FPSCounter()
     is_shooting = False  # Track if mouse button is currently pressed
     shot_burst_start = None  # perf_counter() when the current trigger-hold began
+    burst_pause_until = None  # perf_counter() deadline of a forced burst_fire_ms cooldown
 
     while not stop_event.is_set():
         img = frame_buf.read(timeout=0.01)
@@ -394,6 +425,15 @@ def detection_process(
         current_team_str = shared_state.get("team", "ct")
         target_selector.config.current_team = Team(current_team_str)
 
+        # Update active weapon from shared state (drives which recoil
+        # pattern applies - "none" just means recoil compensation is
+        # skipped below, regardless of what pattern was last loaded).
+        new_weapon = shared_state.get("weapon", "none")
+        if new_weapon != current_weapon:
+            if new_weapon != "none":
+                recoil_manager.set_weapon(new_weapon)
+            current_weapon = new_weapon
+
         # Run detection
         detections = detector.detect(img, verbose=False)
 
@@ -406,15 +446,19 @@ def detection_process(
                 prefer_head=prefer_head_now,
             )
             # A head shot at range is unrealistic regardless of burst
-            # timing - if the pick came back as a far head, redo the
-            # selection forcing body (the sticky radius still re-locks
-            # onto the same enemy's body box, not a fresh target).
-            if target is not None and target.is_head and target.distance > config.aim.head_max_distance:
-                target = target_selector.select_best_target(
-                    detections,
-                    max_distance=config.aim.max_assist_distance,
-                    prefer_head=False,
-                )
+            # timing - if the pick came back as a head that's angularly
+            # too small (i.e. really far in-game, regardless of where it
+            # sits on screen), redo the selection forcing body (the sticky
+            # radius still re-locks onto the same enemy's body box, not a
+            # fresh target).
+            if target is not None and target.is_head:
+                head_angle = fov_mouse.angular_height(target.y1, target.y2)
+                if head_angle < config.aim.head_min_angular_size:
+                    target = target_selector.select_best_target(
+                        detections,
+                        max_distance=config.aim.max_assist_distance,
+                        prefer_head=False,
+                    )
             if target is not None:
                 logger.debug(f"Target acquired: is_head={target.is_head}, confidence={target.confidence:.2f}, pos=({target.aim_x:.1f}, {target.aim_y:.1f})")
         else:
@@ -487,9 +531,17 @@ def detection_process(
                     aim_result.mouse_x = int(clamped_x)
                     aim_result.mouse_y = int(clamped_y)
 
-                # only move if outside dead zone
-                if aim_result.pixel_distance > config.aim.dead_zone:
-                    mouse.move_relative(aim_result.mouse_x, aim_result.mouse_y)
+                # Recoil compensation: raw per-frame mouse deltas from the
+                # pattern (not screen positions), added directly rather than
+                # run through the FOV/angle model - same convention as any
+                # public no-recoil script. Only while actually firing.
+                comp_x, comp_y = 0.0, 0.0
+                if config.aim.recoil.enabled and current_weapon != "none" and is_shooting:
+                    comp_x, comp_y = recoil_manager.get_compensation()
+
+                # only move if outside dead zone (or recoil comp is pushing us)
+                if aim_result.pixel_distance > config.aim.dead_zone or comp_x or comp_y:
+                    mouse.move_relative(int(aim_result.mouse_x + comp_x), int(aim_result.mouse_y + comp_y))
                     logger.debug(f"Aiming: distance={aim_result.pixel_distance:.1f}px, move=({aim_result.mouse_x:.1f}, {aim_result.mouse_y:.1f})")
                     # Note: Removed one_shot clear here so it tracks continuously
                     pass
@@ -499,10 +551,35 @@ def detection_process(
                 # looser one to KEEP firing, so small aim wobble around the
                 # threshold doesn't spam start/stop every frame.
                 if config.aim.auto_shoot:
+                    now = time.perf_counter()
+
+                    if burst_pause_until is not None and now >= burst_pause_until:
+                        burst_pause_until = None
+                    in_burst_pause = burst_pause_until is not None
+
+                    # Controlled burst fire: cut the trigger after
+                    # burst_fire_ms of continuous holding even if still
+                    # dead-on target, then hold off for burst_pause_ms
+                    # before allowing fire to resume. Mimics the short
+                    # bursts a real player uses to control spray, instead
+                    # of relying entirely on recoil.multiplier being tuned
+                    # exactly right.
+                    if (
+                        is_shooting
+                        and config.aim.burst_fire_ms is not None
+                        and shot_burst_start is not None
+                        and (now - shot_burst_start) * 1000.0 >= config.aim.burst_fire_ms
+                    ):
+                        mouse.release()
+                        is_shooting = False
+                        burst_pause_until = now + config.aim.burst_pause_ms / 1000.0
+                        in_burst_pause = True
+                        logger.info(f"Burst pause ({config.aim.burst_fire_ms:.0f}ms fired, {config.aim.burst_pause_ms:.0f}ms cooldown)")
+
                     start_threshold = max(config.aim.dead_zone, config.aim.shoot_start_distance)
                     release_threshold = max(start_threshold, config.aim.shoot_release_distance)
                     active_threshold = release_threshold if is_shooting else start_threshold
-                    if aim_result.pixel_distance <= active_threshold:
+                    if aim_result.pixel_distance <= active_threshold and not in_burst_pause:
                         # Check confidence requirements
                         should_shoot = False
                         if target.is_head and target.confidence >= config.aim.head_confidence:
@@ -515,7 +592,7 @@ def detection_process(
                             is_shooting = True
                             logger.info(f"Started shooting! Target: {'HEAD' if target.is_head else 'BODY'}, confidence={target.confidence:.2f}")
                     else:
-                        # Too far, release if was shooting
+                        # Too far (or in a forced burst pause), release if was shooting
                         if is_shooting:
                             mouse.release()
                             is_shooting = False
@@ -547,6 +624,14 @@ def detection_process(
             shot_burst_start = time.perf_counter()
         elif not is_shooting:
             shot_burst_start = None
+
+        # Mirror the same trigger-hold transitions for recoil compensation
+        # timing (RecoilCompensator lerps its pattern from shot start).
+        if config.aim.recoil.enabled and current_weapon != "none":
+            if is_shooting and not was_shooting:
+                recoil_manager.start_firing()
+            elif not is_shooting and was_shooting:
+                recoil_manager.stop_firing()
 
         # Update FPS
         current_fps = fps()
@@ -603,6 +688,23 @@ def preview_process(
             color = (245, 185, 115) if team == "CT" else (0, 208, 247)
             cv2.putText(
                 img, f"Team: {team}", (20, 90),
+                font, 1.0, color, 2, cv2.LINE_AA,
+            )
+
+        # Draw weapon/recoil-compensation status - the compensation is a
+        # no-op until BOTH config.aim.recoil.enabled is set AND a weapon is
+        # picked via the cycle_weapon hotkey (default "none"), which is easy
+        # to forget mid-game; show it so it's obvious whether it's live.
+        if config.preview.show_weapon:
+            weapon = shared_state.get("weapon", "none").upper()
+            if config.aim.recoil.enabled and weapon != "NONE":
+                weapon_text, color = f"Weapon: {weapon} (recoil ON)", (0, 255, 0)
+            elif weapon != "NONE":
+                weapon_text, color = f"Weapon: {weapon} (recoil config OFF)", (0, 165, 255)
+            else:
+                weapon_text, color = "Weapon: none (recoil OFF)", (128, 128, 128)
+            cv2.putText(
+                img, weapon_text, (20, 130),
                 font, 1.0, color, 2, cv2.LINE_AA,
             )
 

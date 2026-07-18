@@ -252,38 +252,3 @@ class TargetSelector:
         if bodies:
             return min(bodies, key=lambda t: t.distance)
         return min(candidates, key=lambda t: t.distance)  # only a head detected, no choice
-
-    def select_all_sorted(
-        self,
-        detections: Dict[str, List[Dict]],
-        max_distance: Optional[float] = None,
-    ) -> List[Target]:
-        """
-        Get all enemy targets sorted by priority.
-
-        Args:
-            detections: Dict of class_name -> list of detection dicts
-            max_distance: Maximum distance from crosshair (pixels)
-
-        Returns:
-            List of Targets sorted by priority (best first)
-        """
-        enemies = self.filter_enemies(detections)
-
-        if max_distance is not None:
-            enemies = [t for t in enemies if t.distance <= max_distance]
-
-        # Sort by: heads first (if prioritized), then by distance
-        def sort_key(t: Target) -> Tuple[int, float]:
-            head_priority = 0 if (self.config.prioritize_heads and t.is_head) else 1
-            return (head_priority, t.distance)
-
-        return sorted(enemies, key=sort_key)
-
-    def update_team(self) -> None:
-        """Toggle the current team (called when team switch hotkey is pressed)."""
-        from config import Team
-        if self.config.current_team == Team.CT:
-            self.config.current_team = Team.T
-        else:
-            self.config.current_team = Team.CT
