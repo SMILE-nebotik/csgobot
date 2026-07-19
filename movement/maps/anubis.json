@@ -1,0 +1,24 @@
+{
+  "_comment": "de_anubis waypoint graph. Coords radar-local (0..1, approximate - topology correct, calibrate in-game with ']'). Requires cl_radar_rotate 0 + cl_radar_always_centered 0.",
+  "nodes": {
+    "t_spawn":    [0.50, 0.85],
+    "canal":      [0.34, 0.68],
+    "a_site":     [0.30, 0.42],
+    "water":      [0.48, 0.55],
+    "mid":        [0.50, 0.45],
+    "connector":  [0.58, 0.50],
+    "b_site":     [0.70, 0.40],
+    "street":     [0.72, 0.62],
+    "palace":     [0.40, 0.30],
+    "ct_spawn":   [0.52, 0.24]
+  },
+  "edges": [
+    ["t_spawn", "canal"], ["t_spawn", "water"], ["t_spawn", "street"],
+    ["canal", "a_site"], ["water", "mid"], ["mid", "connector"],
+    ["mid", "palace"], ["connector", "b_site"], ["a_site", "palace"],
+    ["a_site", "ct_spawn"], ["palace", "ct_spawn"], ["b_site", "street"],
+    ["b_site", "ct_spawn"]
+  ],
+  "patrol": ["t_spawn", "canal", "a_site", "palace", "mid", "water",
+             "connector", "b_site", "street", "ct_spawn"]
+}

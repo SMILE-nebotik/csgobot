@@ -58,6 +58,28 @@ class MinimapReader:
         y0 = int(self.top_frac * frame_h)
         return x0, y0, x0 + size_px, y0 + size_px
 
+    def to_radar_local(self, frame_frac: Optional[Tuple[float, float]],
+                       frame_w: int, frame_h: int) -> Optional[Tuple[float, float]]:
+        """Convert a whole-frame fraction (what read() returns) into a
+        radar-local fraction (0..1 inside the radar box). This is the stable
+        "where am I on the map" coordinate the navigator/waypoints use - it
+        doesn't shift if the radar rect config changes. Returns None if the
+        point is outside the radar box or input is None."""
+        if frame_frac is None:
+            return None
+        x0, y0, x1, y1 = self.rect_pixels(frame_w, frame_h)
+        w = x1 - x0
+        h = y1 - y0
+        if w <= 0 or h <= 0:
+            return None
+        px = frame_frac[0] * frame_w
+        py = frame_frac[1] * frame_h
+        lx = (px - x0) / w
+        ly = (py - y0) / h
+        if not (0.0 <= lx <= 1.0 and 0.0 <= ly <= 1.0):
+            return None
+        return (lx, ly)
+
     def read(self, frame: np.ndarray) -> Optional[Tuple[float, float]]:
         """Return the player blip position as (fx, fy) fractions of the WHOLE
         frame (0..1), or None if not found. Fractions keep it resolution- and

@@ -1,0 +1,26 @@
+{
+  "_comment": "de_overpass waypoint graph. Coords radar-local (0..1, approximate - topology correct, calibrate in-game with ']'). Requires cl_radar_rotate 0 + cl_radar_always_centered 0.",
+  "nodes": {
+    "t_spawn":     [0.60, 0.85],
+    "playground":  [0.42, 0.72],
+    "bathrooms":   [0.36, 0.55],
+    "b_site":      [0.30, 0.40],
+    "monster":     [0.44, 0.42],
+    "connector":   [0.54, 0.48],
+    "a_long":      [0.70, 0.55],
+    "a_site":      [0.72, 0.36],
+    "bank":        [0.60, 0.34],
+    "water":       [0.48, 0.62],
+    "canal":       [0.66, 0.70],
+    "ct_spawn":    [0.52, 0.24]
+  },
+  "edges": [
+    ["t_spawn", "playground"], ["t_spawn", "canal"], ["playground", "bathrooms"],
+    ["playground", "water"], ["bathrooms", "b_site"], ["b_site", "monster"],
+    ["monster", "connector"], ["connector", "bank"], ["connector", "a_site"],
+    ["canal", "a_long"], ["a_long", "a_site"], ["a_site", "bank"],
+    ["bank", "ct_spawn"], ["b_site", "ct_spawn"], ["water", "monster"]
+  ],
+  "patrol": ["t_spawn", "playground", "bathrooms", "b_site", "monster",
+             "connector", "bank", "a_site", "a_long", "canal", "water", "ct_spawn"]
+}

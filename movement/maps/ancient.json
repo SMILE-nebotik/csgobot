@@ -1,0 +1,25 @@
+{
+  "_comment": "de_ancient waypoint graph. Coords radar-local (0..1, approximate - topology correct, calibrate in-game with ']'). Requires cl_radar_rotate 0 + cl_radar_always_centered 0.",
+  "nodes": {
+    "t_spawn":   [0.50, 0.85],
+    "mid":       [0.50, 0.58],
+    "cave":      [0.68, 0.62],
+    "ramp":      [0.72, 0.42],
+    "b_site":    [0.72, 0.25],
+    "donut":     [0.58, 0.38],
+    "tunnel":    [0.36, 0.62],
+    "alley":     [0.28, 0.45],
+    "a_site":    [0.30, 0.28],
+    "red":       [0.44, 0.30],
+    "ct_spawn":  [0.50, 0.20]
+  },
+  "edges": [
+    ["t_spawn", "mid"], ["t_spawn", "cave"], ["t_spawn", "tunnel"],
+    ["mid", "donut"], ["mid", "red"], ["cave", "ramp"], ["ramp", "b_site"],
+    ["b_site", "donut"], ["b_site", "ct_spawn"], ["donut", "ct_spawn"],
+    ["tunnel", "alley"], ["alley", "a_site"], ["a_site", "red"],
+    ["a_site", "ct_spawn"], ["red", "ct_spawn"]
+  ],
+  "patrol": ["t_spawn", "cave", "ramp", "b_site", "donut", "mid", "red",
+             "a_site", "alley", "tunnel", "ct_spawn"]
+}

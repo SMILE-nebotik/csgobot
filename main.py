@@ -6,6 +6,7 @@ Architecture: [Grab Process] --shared memory--> [Detection Process] --queue--> [
 
 import logging
 import multiprocessing
+import os
 import signal
 import sys
 import time
@@ -55,6 +56,36 @@ WEAPON_CYCLE = [
     "sg553", "ump45",
 ]
 
+# Opposite movement key, for counter-strafing (tap the opposite of the
+# direction you're moving to stop dead - CS2 accuracy needs a full stop).
+_OPPOSITE_KEY = {"w": "s", "s": "w", "a": "d", "d": "a"}
+
+
+def _apply_keys(keyboard_ctl, held: set, desired: set) -> None:
+    """Press keys newly wanted, release keys no longer wanted, so a held key
+    stays held across frames (press once) instead of being re-pressed."""
+    for k in desired - held:
+        keyboard_ctl.press(k)
+    for k in held - desired:
+        keyboard_ctl.release(k)
+    held.clear()
+    held.update(desired)
+
+
+def _release_all_keys(keyboard_ctl, held: set) -> None:
+    for k in list(held):
+        keyboard_ctl.release(k)
+    held.clear()
+
+
+def _counter_strafe(keyboard_ctl, moving_keys: set, hold_ms: float) -> None:
+    """Briefly tap the opposite of each movement key to kill momentum."""
+    for k in moving_keys:
+        opp = _OPPOSITE_KEY.get(k)
+        if opp:
+            keyboard_ctl.tap(opp, hold_ms=hold_ms)
+
+
 # Logging setup
 logging.basicConfig(
     level=logging.INFO,
@@ -74,7 +105,8 @@ class CS2Bot:
 
         # Multiprocessing primitives
         self.stop_event = multiprocessing.Event()
-        self.activated = multiprocessing.Event()
+        self.activated = multiprocessing.Event()          # aim/shoot (CAPS)
+        self.movement_activated = multiprocessing.Event()  # map movement (\\)
 
         # Zero-copy shared-memory hand-off for grab -> detection (the
         # FPS-critical hop); preview is not latency-sensitive so it keeps
@@ -109,7 +141,15 @@ class CS2Bot:
             "weapon_has_pattern": False,
             # Player position on the minimap (Phase 6), or None if not found.
             "minimap_pos": None,
+            # Map-movement state (separate toggle from aim, on '\\').
+            "movement_activated": False,
+            "nav_state": "idle",   # idle | navigate | kickstart | recover | engage
+            "nav_target": None,    # current waypoint node name
         })
+
+        # Waypoint-record cursor (record-waypoint hotkey walks node names).
+        self._record_nodes = None
+        self._record_idx = 0
 
         self.processes = []
 
@@ -126,6 +166,14 @@ class CS2Bot:
         keyboard.add_hotkey(
             self.config.hotkeys.cycle_weapon,
             self._cycle_weapon,
+        )
+        keyboard.add_hotkey(
+            self.config.hotkeys.movement_activation,
+            self._toggle_movement,
+        )
+        keyboard.add_hotkey(
+            self.config.hotkeys.record_waypoint,
+            self._record_waypoint,
         )
         keyboard.add_hotkey(
             self.config.hotkeys.exit,
@@ -172,6 +220,72 @@ class CS2Bot:
         self.shared_state["weapon"] = new_weapon
         logger.info(f"Weapon changed to: {new_weapon.upper()}")
 
+    def _toggle_movement(self) -> None:
+        """Toggle map movement (separate from aim). Requires
+        config.movement.enabled to actually do anything in the loop."""
+        if self.movement_activated.is_set():
+            self.movement_activated.clear()
+            self.shared_state["movement_activated"] = False
+            logger.info("Movement DEACTIVATED")
+        else:
+            self.movement_activated.set()
+            self.shared_state["movement_activated"] = True
+            if not self.config.movement.enabled:
+                logger.warning("Movement toggled ON but config.movement.enabled=False "
+                               "- set it True to actually move.")
+            else:
+                logger.info("Movement ACTIVATED")
+
+    def _record_waypoint(self) -> None:
+        """Log the current radar-local position for calibrating the waypoint
+        graph. It cycles through the active map's node NAMES in order, so you
+        just walk the map node-by-node pressing this hotkey and get a ready-
+        to-paste `"node": [x, y],` list in movement/maps/<map>_recorded.txt.
+        The log tells you which node to walk to next."""
+        pos = self.shared_state.get("minimap_pos")
+        if pos is None:
+            logger.warning("Record waypoint: no minimap position right now.")
+            return
+        mm = self.config.minimap
+        w = self.config.capture_region.width
+        h = self.config.capture_region.height
+        size_px = int(mm.size_frac * h)
+        if size_px <= 0:
+            return
+        lx = (pos[0] * w - int(mm.left_frac * w)) / size_px
+        ly = (pos[1] * h - int(mm.top_frac * h)) / size_px
+
+        # Node names for the active map (loaded once), so each press labels
+        # the coordinate with the next expected callout.
+        if self._record_nodes is None:
+            self._record_nodes = []
+            try:
+                import json
+                gp = os.path.join(self.config.movement.maps_dir,
+                                  f"{self.config.movement.map_name}.json")
+                self._record_nodes = list(
+                    json.loads(open(gp, encoding="utf-8").read()).get("nodes", {}))
+            except Exception:
+                pass
+        if self._record_nodes and self._record_idx < len(self._record_nodes):
+            name = self._record_nodes[self._record_idx]
+        else:
+            name = f"node{self._record_idx}"
+        self._record_idx += 1
+        nxt = (self._record_nodes[self._record_idx]
+               if self._record_nodes and self._record_idx < len(self._record_nodes)
+               else "(done - all named nodes recorded)")
+
+        path = os.path.join(self.config.movement.maps_dir,
+                            f"{self.config.movement.map_name}_recorded.txt")
+        try:
+            os.makedirs(self.config.movement.maps_dir, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(f'    "{name}": [{lx:.4f}, {ly:.4f}],\n')
+            logger.info(f"Recorded '{name}' [{lx:.4f}, {ly:.4f}] -> {path}  |  next: {nxt}")
+        except Exception as e:
+            logger.error(f"Record waypoint failed: {e}")
+
     def _shutdown(self, *args) -> None:
         """Signal shutdown."""
         logger.info("Shutdown requested...")
@@ -205,6 +319,7 @@ class CS2Bot:
                     self.preview_queue,
                     self.stop_event,
                     self.activated,
+                    self.movement_activated,
                     self.shared_state,
                     self.config,
                 ),
@@ -330,6 +445,7 @@ def detection_process(
     preview_queue: multiprocessing.Queue,
     stop_event: multiprocessing.Event,
     activated: multiprocessing.Event,
+    movement_activated: multiprocessing.Event,
     shared_state: dict,
     config: AppConfig,
 ) -> None:
@@ -477,6 +593,33 @@ def detection_process(
         logger.warning("No keyboard backend available (auto-reload off)")
     last_reload_time = 0.0
 
+    # Map navigation (movement/ package). Needs both a keyboard backend (WASD)
+    # and config.movement.enabled; otherwise stays off and the aimbot behaves
+    # exactly as before.
+    navigator = None
+    held_keys: set = set()
+    was_navigating = False
+    last_move_keys: set = set()
+    if config.movement.enabled and keyboard_ctl is not None and minimap_reader is not None:
+        try:
+            from movement import WaypointGraph, MapNavigator, build_mission
+            graph_path = os.path.join(
+                config.movement.maps_dir, f"{config.movement.map_name}.json")
+            graph = WaypointGraph.from_json(graph_path)
+            navigator = MapNavigator(
+                graph, build_mission(config.movement.mission), fov_mouse, config.movement)
+            logger.info(
+                f"Movement enabled: map={config.movement.map_name}, "
+                f"mission={config.movement.mission}, nodes={len(graph.nodes)}")
+        except Exception as e:
+            logger.error(f"Movement init failed (movement disabled): {e}")
+            navigator = None
+    elif config.movement.enabled and keyboard_ctl is None:
+        logger.warning("config.movement.enabled=True but no keyboard backend - movement off.")
+    elif config.movement.enabled:  # minimap_reader is None
+        logger.warning("config.movement.enabled=True but config.minimap.enabled=False - "
+                       "movement needs the minimap for position; movement off.")
+
     frame_buf = SharedFrameBuffer(frame_handle)
     fps = FPSCounter()
     is_shooting = False  # Track if mouse button is currently pressed
@@ -487,6 +630,15 @@ def detection_process(
         img = frame_buf.read(timeout=0.01)
         if img is None:
             continue
+
+        # shared_state is a multiprocessing.Manager dict - every get/set is a
+        # synchronized IPC round-trip to the manager process. In this hot loop
+        # that was ~15 round-trips/frame (~750/s at 50fps). Instead: take ONE
+        # snapshot to read from, and collect writes into a plain dict flushed
+        # ONCE at the end of the frame. (These fields are just cross-process
+        # signals; a one-frame-stale read is irrelevant.)
+        state = shared_state.copy()
+        state_writes = {}
 
         was_shooting = is_shooting
 
@@ -499,7 +651,7 @@ def detection_process(
             prefer_head_now = burst_ms < config.aim.tap_burst_ms
 
         # Update team from shared state
-        current_team_str = shared_state.get("team", "ct")
+        current_team_str = state.get("team", "ct")
         target_selector.config.current_team = Team(current_team_str)
 
         # Update active weapon from shared state (drives which recoil
@@ -513,13 +665,13 @@ def detection_process(
         # return value tells us whether a pattern actually exists, which we
         # surface in shared_state for the preview to show honestly instead
         # of implying compensation is active when there's nothing loaded.
-        new_weapon = shared_state.get("weapon", "none")
+        new_weapon = state.get("weapon", "none")
         if new_weapon != current_weapon:
             if new_weapon != "none":
                 has_pattern = recoil_manager.set_weapon(new_weapon)
-                shared_state["weapon_has_pattern"] = has_pattern
+                state_writes["weapon_has_pattern"] = has_pattern
             else:
-                shared_state["weapon_has_pattern"] = False
+                state_writes["weapon_has_pattern"] = False
             current_weapon = new_weapon
 
         # Run detection
@@ -735,12 +887,12 @@ def detection_process(
             config.aim.auto_reload.enabled
             and keyboard_ctl is not None
             and activated.is_set()
-            and shared_state.get("gsi_alive")
+            and state.get("gsi_alive")
             and not is_shooting
         ):
-            ammo_clip = shared_state.get("ammo_clip", -1)
-            ammo_reserve = shared_state.get("ammo_reserve", -1)
-            reloading = shared_state.get("weapon_reloading", False)
+            ammo_clip = state.get("ammo_clip", -1)
+            ammo_reserve = state.get("ammo_reserve", -1)
+            reloading = state.get("weapon_reloading", False)
             now = time.perf_counter()
             no_enemies = not target_selector.filter_enemies(detections)
             if (
@@ -760,12 +912,55 @@ def detection_process(
 
         # Minimap: locate the player blip on the radar (position only; the
         # preview overlays the search box + point so it can be calibrated).
+        minimap_pos = None
         if minimap_reader is not None:
-            shared_state["minimap_pos"] = minimap_reader.read(img)
+            minimap_pos = minimap_reader.read(img)
+            state_writes["minimap_pos"] = minimap_pos
+
+        # --- Map movement orchestration (state machine) ---
+        # Mutually exclusive with aiming per frame: ENGAGE (aim active AND an
+        # enemy is locked) always beats NAVIGATE, so only one of them ever
+        # moves the mouse in a given frame. When engaging we release WASD and
+        # (on the navigate->engage transition) counter-strafe to a dead stop
+        # for an accurate shot; the existing aim/shoot block above owns the
+        # mouse. When navigating, the navigator owns the mouse (yaw steering).
+        nav_state = "idle"
+        nav_target = None
+        if navigator is not None:
+            h_img, w_img = img.shape[:2]
+            radar_pos = minimap_reader.to_radar_local(minimap_pos, w_img, h_img)
+            engaging = activated.is_set() and target is not None
+            move_on = movement_activated.is_set()
+
+            if not move_on or engaging or radar_pos is None:
+                if held_keys:
+                    if engaging and was_navigating and config.movement.counter_strafe:
+                        _counter_strafe(keyboard_ctl, last_move_keys,
+                                        config.movement.counter_strafe_ms)
+                    _release_all_keys(keyboard_ctl, held_keys)
+                navigator.stop()
+                was_navigating = False
+                nav_state = "engage" if engaging else "idle"
+            else:
+                cmd = navigator.update(radar_pos, time.perf_counter())
+                _apply_keys(keyboard_ctl, held_keys, cmd.keys)
+                if cmd.yaw:
+                    mouse.move_relative(int(cmd.yaw), 0)
+                last_move_keys = set(cmd.keys) & set(_OPPOSITE_KEY)
+                was_navigating = True
+                nav_state = cmd.state
+                nav_target = navigator.target
+
+        state_writes["nav_state"] = nav_state
+        state_writes["nav_target"] = nav_target
 
         # Update FPS
         current_fps = fps()
-        shared_state["fps"] = current_fps
+        state_writes["fps"] = current_fps
+
+        # Flush all this frame's shared_state changes in a single IPC call.
+        if state_writes:
+            shared_state.update(state_writes)
 
         # Send to preview
         if config.preview.enabled:
@@ -780,6 +975,12 @@ def detection_process(
                     break
 
             preview_queue.put_nowait(img)
+
+    # Safety: never leave a movement key (e.g. W) stuck down on shutdown.
+    if keyboard_ctl is not None and held_keys:
+        _release_all_keys(keyboard_ctl, held_keys)
+    if is_shooting:
+        mouse.release()
 
     logger.info("Stopped")
 
@@ -798,15 +999,32 @@ def preview_process(
 
     font = cv2.FONT_HERSHEY_SIMPLEX
 
+    # Load the waypoint graph so the overlay can show nodes/edges vs the real
+    # radar (to calibrate node coordinates). Independent of movement.enabled -
+    # you want to SEE the graph while tuning even before turning movement on.
+    nav_graph = None
+    try:
+        from movement import WaypointGraph
+        graph_path = os.path.join(
+            config.movement.maps_dir, f"{config.movement.map_name}.json")
+        if os.path.exists(graph_path):
+            nav_graph = WaypointGraph.from_json(graph_path)
+    except Exception as e:
+        logger.warning(f"Could not load waypoint graph for overlay: {e}")
+
     while not stop_event.is_set():
         try:
             img = queue.get(timeout=0.01)
         except Exception:
             continue
 
+        # One snapshot per frame instead of ~13 Manager-dict IPC round-trips
+        # (preview is read-only w.r.t. shared_state).
+        state = shared_state.copy()
+
         # Draw FPS
         if config.preview.show_fps:
-            fps_text = f"FPS: {shared_state.get('fps', 0):.1f}"
+            fps_text = f"FPS: {state.get('fps', 0):.1f}"
             cv2.putText(
                 img, fps_text, (20, 50),
                 font, 1.0, (0, 255, 0), 2, cv2.LINE_AA,
@@ -814,7 +1032,7 @@ def preview_process(
 
         # Draw team indicator
         if config.preview.show_team:
-            team = shared_state.get("team", "ct").upper()
+            team = state.get("team", "ct").upper()
             color = (245, 185, 115) if team == "CT" else (0, 208, 247)
             cv2.putText(
                 img, f"Team: {team}", (20, 90),
@@ -829,7 +1047,7 @@ def preview_process(
         # activated - replacing the old ambiguous "(recoil ON/OFF)" tag with
         # full, unambiguous phrases instead of bare ON/OFF.
         if config.preview.show_weapon:
-            is_active = bool(shared_state.get("activated", False))
+            is_active = bool(state.get("activated", False))
 
             if not is_active:
                 cv2.putText(
@@ -837,8 +1055,8 @@ def preview_process(
                     font, 1.0, (128, 128, 128), 2, cv2.LINE_AA,
                 )
             else:
-                weapon = shared_state.get("weapon", "none").upper()
-                has_pattern = shared_state.get("weapon_has_pattern", False)
+                weapon = state.get("weapon", "none").upper()
+                has_pattern = state.get("weapon_has_pattern", False)
                 if weapon == "NONE":
                     recoil_status, color = "no weapon detected", (128, 128, 128)
                 elif not has_pattern:
@@ -854,9 +1072,9 @@ def preview_process(
 
                 # Append the live ammo count when GSI is feeding it.
                 ammo_str = ""
-                if shared_state.get("gsi_alive"):
-                    clip = shared_state.get("ammo_clip", -1)
-                    reserve = shared_state.get("ammo_reserve", -1)
+                if state.get("gsi_alive"):
+                    clip = state.get("ammo_clip", -1)
+                    reserve = state.get("ammo_reserve", -1)
                     if clip is not None and clip >= 0:
                         ammo_str = f" | Ammo: {clip}/{reserve}"
 
@@ -866,11 +1084,25 @@ def preview_process(
                 )
 
                 # Reload indicator while GSI reports the weapon reloading.
-                if shared_state.get("weapon_reloading"):
+                if state.get("weapon_reloading"):
                     cv2.putText(
                         img, "RELOAD", (20, 170),
                         font, 1.0, (0, 215, 255), 2, cv2.LINE_AA,
                     )
+
+        # Movement status - separate toggle from aim, so it gets its own line.
+        if config.preview.show_movement:
+            if state.get("movement_activated"):
+                nav_state = state.get("nav_state", "idle")
+                nav_target = state.get("nav_target")
+                tgt = f" -> {nav_target}" if nav_target else ""
+                if not config.movement.enabled:
+                    move_text, mcolor = "MOVE: ON but config.movement.enabled=False", (0, 165, 255)
+                else:
+                    move_text, mcolor = f"MOVE: ON [{nav_state}{tgt}]", (0, 255, 0)
+            else:
+                move_text, mcolor = "MOVE: OFF (\\ to activate)", (128, 128, 128)
+            cv2.putText(img, move_text, (20, 210), font, 1.0, mcolor, 2, cv2.LINE_AA)
 
         # Minimap calibration overlay: the search box (tune rect_frac) and
         # the detected player blip (tune the HSV range until the marker sits
@@ -881,7 +1113,28 @@ def preview_process(
             x0 = int(config.minimap.left_frac * w)
             y0 = int(config.minimap.top_frac * h)
             cv2.rectangle(img, (x0, y0), (x0 + size_px, y0 + size_px), (255, 255, 0), 1)
-            pos = shared_state.get("minimap_pos")
+
+            # Waypoint graph overlay (for calibrating node coords vs the real
+            # map): edges as thin lines, nodes as dots+labels, current target
+            # highlighted. radar-local (0..1) -> frame px inside the radar box.
+            if nav_graph is not None and config.preview.show_movement:
+                def _rl_to_px(p):
+                    return (int(x0 + p[0] * size_px), int(y0 + p[1] * size_px))
+                for a, nbrs in nav_graph.adj.items():
+                    for b in nbrs:
+                        if a < b:  # draw each undirected edge once
+                            cv2.line(img, _rl_to_px(nav_graph.pos(a)),
+                                     _rl_to_px(nav_graph.pos(b)), (180, 180, 180), 1, cv2.LINE_AA)
+                tgt_name = state.get("nav_target")
+                for name, npos in nav_graph.nodes.items():
+                    ppx = _rl_to_px(npos)
+                    is_tgt = (name == tgt_name)
+                    ncol = (0, 255, 255) if is_tgt else (0, 140, 255)
+                    cv2.circle(img, ppx, 4 if is_tgt else 3, ncol, -1)
+                    cv2.putText(img, name, (ppx[0] + 4, ppx[1] - 4),
+                                font, 0.35, ncol, 1, cv2.LINE_AA)
+
+            pos = state.get("minimap_pos")
             if pos:
                 px, py = int(pos[0] * w), int(pos[1] * h)
                 cv2.circle(img, (px, py), 5, (0, 0, 255), 2)

@@ -1,0 +1,36 @@
+{
+  "_comment": "de_dust2 waypoint graph. Coordinates are radar-local (0..1 inside the radar box, x=left->right, y=top->bottom). These are APPROXIMATE starter positions based on the standard non-rotating whole-map radar (cl_radar_rotate 0, cl_radar_always_centered 0). The TOPOLOGY (edges) is correct; the exact node coordinates should be calibrated in-game with the record-waypoint hotkey (see movement plan, Phase D) - walk to each callout, press it, copy the logged coord here.",
+  "nodes": {
+    "t_spawn":        [0.52, 0.08],
+    "upper_tunnels":  [0.34, 0.20],
+    "b_tunnels":      [0.24, 0.40],
+    "b_site":         [0.20, 0.30],
+    "mid":            [0.52, 0.42],
+    "mid_doors":      [0.42, 0.55],
+    "catwalk":        [0.62, 0.52],
+    "a_site":         [0.60, 0.66],
+    "pit":            [0.75, 0.60],
+    "long":           [0.74, 0.35],
+    "ct_spawn":       [0.48, 0.82]
+  },
+  "edges": [
+    ["t_spawn", "upper_tunnels"],
+    ["t_spawn", "mid"],
+    ["t_spawn", "long"],
+    ["upper_tunnels", "b_tunnels"],
+    ["b_tunnels", "b_site"],
+    ["b_site", "mid_doors"],
+    ["b_site", "ct_spawn"],
+    ["mid_doors", "mid"],
+    ["mid_doors", "ct_spawn"],
+    ["mid", "catwalk"],
+    ["mid", "ct_spawn"],
+    ["catwalk", "a_site"],
+    ["a_site", "long"],
+    ["a_site", "pit"],
+    ["a_site", "ct_spawn"],
+    ["long", "pit"]
+  ],
+  "patrol": ["t_spawn", "upper_tunnels", "b_tunnels", "b_site", "mid_doors",
+             "mid", "catwalk", "a_site", "long", "pit", "ct_spawn"]
+}

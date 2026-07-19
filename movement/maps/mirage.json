@@ -1,0 +1,27 @@
+{
+  "_comment": "de_mirage waypoint graph. Coords radar-local (0..1, approximate starter positions - topology is correct, calibrate exact coords in-game with the record-waypoint hotkey ']'. Requires cl_radar_rotate 0 + cl_radar_always_centered 0).",
+  "nodes": {
+    "t_spawn":   [0.18, 0.82],
+    "t_ramp":    [0.30, 0.68],
+    "palace":    [0.30, 0.50],
+    "a_site":    [0.32, 0.30],
+    "catwalk":   [0.42, 0.42],
+    "connector": [0.48, 0.34],
+    "top_mid":   [0.50, 0.60],
+    "mid":       [0.52, 0.48],
+    "market":    [0.68, 0.40],
+    "b_apps":    [0.80, 0.72],
+    "b_site":    [0.74, 0.50],
+    "ct_spawn":  [0.55, 0.22]
+  },
+  "edges": [
+    ["t_spawn", "t_ramp"], ["t_spawn", "top_mid"], ["t_spawn", "b_apps"],
+    ["t_ramp", "palace"], ["palace", "a_site"], ["a_site", "catwalk"],
+    ["a_site", "connector"], ["a_site", "ct_spawn"], ["catwalk", "mid"],
+    ["connector", "mid"], ["connector", "ct_spawn"], ["top_mid", "mid"],
+    ["mid", "market"], ["market", "b_site"], ["market", "ct_spawn"],
+    ["b_apps", "b_site"], ["b_site", "ct_spawn"]
+  ],
+  "patrol": ["t_spawn", "t_ramp", "palace", "a_site", "catwalk", "connector",
+             "mid", "top_mid", "market", "b_site", "b_apps", "ct_spawn"]
+}

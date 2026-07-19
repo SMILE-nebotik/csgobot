@@ -186,3 +186,14 @@ fabric.properties
 
 # custom
 _untracked
+
+# Training output (ultralytics writes runs/detect/... - artifacts, not source)
+runs/
+
+# Model weights - large binaries, shouldn't live in git history
+*.pt
+*.onnx
+*.engine
+
+# Waypoint-graph calibration dumps (from the record-waypoint hotkey)
+movement/maps/*_recorded.txt

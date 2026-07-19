@@ -1,7 +1,10 @@
 """
 Detection module for CS2 bot.
 
-Supports YOLOv8 (and can be extended for YOLOv7).
+Currently ships a single YOLOv8/ultralytics detector (which also loads
+compiled .engine/.onnx models - see YOLOv8Detector.is_compiled). main.py
+instantiates YOLOv8Detector directly; there's no runtime type switch, so no
+factory here.
 """
 
 from .base import BaseDetector
@@ -11,24 +14,3 @@ __all__ = [
     "BaseDetector",
     "YOLOv8Detector",
 ]
-
-
-def get_detector(detector_type: str, **kwargs) -> BaseDetector:
-    """
-    Factory function to get a detector by type.
-
-    Args:
-        detector_type: "yolov8" or "yolov7"
-        **kwargs: Passed to detector constructor
-
-    Returns:
-        Detector instance
-    """
-    detectors = {
-        "yolov8": YOLOv8Detector,
-    }
-
-    if detector_type not in detectors:
-        raise ValueError(f"Unknown detector type: {detector_type}. Available: {list(detectors.keys())}")
-
-    return detectors[detector_type](**kwargs)

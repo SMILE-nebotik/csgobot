@@ -147,51 +147,6 @@ class FOVMouseMovement:
             angular_distance=angular_distance,
         )
 
-    def get_move_to_point(
-        self,
-        target: Tuple[float, float],
-        smoothing: float = 1.0,
-    ) -> AimResult:
-        """
-        Convenience method that accepts a point tuple.
-
-        Args:
-            target: (x, y) coordinates of target on screen
-            smoothing: Smoothing factor
-
-        Returns:
-            AimResult with all calculated values
-        """
-        return self.get_move(target[0], target[1], smoothing)
-
-    def recalibrate(self, new_x360: int) -> None:
-        """
-        Update the x360 calibration value.
-
-        This can be called if the user changes game sensitivity.
-
-        Args:
-            new_x360: New mouse units for 360 degree rotation
-        """
-        self.fov.x360 = new_x360
-        self._pixels_per_degree = new_x360 / 360.0
-
-    def update_fov(self, horizontal: float, vertical: float) -> None:
-        """
-        Update FOV values (e.g., if user zooms with a scope).
-
-        Args:
-            horizontal: New horizontal FOV in degrees
-            vertical: New vertical FOV in degrees
-        """
-        self.fov.horizontal = horizontal
-        self.fov.vertical = vertical
-
-        # Recalculate focal lengths
-        self._focal_x = (self.screen.width / 2) / tan(radians(horizontal / 2))
-        self._focal_y = (self.screen.height / 2) / tan(radians(vertical / 2))
-
-
 # Utility function for quick testing
 def test_fov_math():
     """

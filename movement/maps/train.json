@@ -1,0 +1,25 @@
+{
+  "_comment": "de_train waypoint graph. Coords radar-local (0..1, approximate - topology correct, calibrate in-game with ']'). Requires cl_radar_rotate 0 + cl_radar_always_centered 0.",
+  "nodes": {
+    "t_spawn":    [0.50, 0.85],
+    "ivy":        [0.34, 0.70],
+    "a_site":     [0.34, 0.45],
+    "popdog":     [0.46, 0.52],
+    "main":       [0.58, 0.68],
+    "b_site":     [0.66, 0.45],
+    "lower":      [0.60, 0.55],
+    "upper":      [0.50, 0.40],
+    "connector":  [0.48, 0.46],
+    "ladder":     [0.40, 0.34],
+    "ct_spawn":   [0.50, 0.24]
+  },
+  "edges": [
+    ["t_spawn", "ivy"], ["t_spawn", "main"], ["ivy", "a_site"],
+    ["a_site", "popdog"], ["a_site", "ladder"], ["popdog", "connector"],
+    ["main", "lower"], ["lower", "b_site"], ["b_site", "upper"],
+    ["upper", "connector"], ["connector", "ladder"], ["ladder", "ct_spawn"],
+    ["upper", "ct_spawn"], ["b_site", "ct_spawn"]
+  ],
+  "patrol": ["t_spawn", "ivy", "a_site", "ladder", "connector", "popdog",
+             "upper", "b_site", "lower", "main", "ct_spawn"]
+}

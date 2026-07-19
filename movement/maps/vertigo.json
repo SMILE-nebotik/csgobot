@@ -1,0 +1,25 @@
+{
+  "_comment": "de_vertigo waypoint graph. Coords radar-local (0..1, approximate - topology correct, calibrate in-game with ']'). Requires cl_radar_rotate 0 + cl_radar_always_centered 0.",
+  "nodes": {
+    "t_spawn":    [0.50, 0.85],
+    "t_ramp":     [0.38, 0.70],
+    "mid":        [0.50, 0.55],
+    "a_ramp":     [0.34, 0.50],
+    "a_site":     [0.30, 0.32],
+    "connector":  [0.48, 0.40],
+    "b_stairs":   [0.66, 0.62],
+    "b_site":     [0.70, 0.42],
+    "sandbags":   [0.60, 0.35],
+    "ct_spawn":   [0.50, 0.22],
+    "elevator":   [0.42, 0.28]
+  },
+  "edges": [
+    ["t_spawn", "t_ramp"], ["t_spawn", "mid"], ["t_ramp", "a_ramp"],
+    ["a_ramp", "a_site"], ["mid", "connector"], ["mid", "b_stairs"],
+    ["connector", "a_site"], ["connector", "sandbags"], ["a_site", "elevator"],
+    ["a_site", "ct_spawn"], ["elevator", "ct_spawn"], ["b_stairs", "b_site"],
+    ["b_site", "sandbags"], ["b_site", "ct_spawn"], ["sandbags", "ct_spawn"]
+  ],
+  "patrol": ["t_spawn", "t_ramp", "a_ramp", "a_site", "connector", "mid",
+             "b_stairs", "b_site", "sandbags", "elevator", "ct_spawn"]
+}

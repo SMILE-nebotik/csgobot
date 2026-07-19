@@ -1,0 +1,26 @@
+{
+  "_comment": "de_nuke waypoint graph. NOTE nuke is vertical (A over B) - the whole-map radar shows both levels stacked; these are approximate 2D projections, calibrate in-game with ']'. Requires cl_radar_rotate 0 + cl_radar_always_centered 0.",
+  "nodes": {
+    "t_spawn":   [0.85, 0.55],
+    "outside":   [0.70, 0.72],
+    "garage":    [0.55, 0.72],
+    "main":      [0.45, 0.60],
+    "ramp":      [0.60, 0.50],
+    "a_site":    [0.45, 0.42],
+    "hut":       [0.32, 0.50],
+    "heaven":    [0.38, 0.32],
+    "b_site":    [0.45, 0.55],
+    "secret":    [0.30, 0.68],
+    "lobby":     [0.62, 0.40],
+    "ct_spawn":  [0.25, 0.38]
+  },
+  "edges": [
+    ["t_spawn", "outside"], ["outside", "garage"], ["outside", "secret"],
+    ["garage", "main"], ["main", "ramp"], ["ramp", "a_site"], ["ramp", "lobby"],
+    ["a_site", "heaven"], ["a_site", "hut"], ["a_site", "b_site"],
+    ["hut", "ct_spawn"], ["heaven", "ct_spawn"], ["lobby", "ct_spawn"],
+    ["secret", "b_site"]
+  ],
+  "patrol": ["t_spawn", "outside", "garage", "main", "ramp", "a_site",
+             "heaven", "ct_spawn", "hut", "b_site", "secret", "lobby"]
+}

@@ -1,0 +1,25 @@
+{
+  "_comment": "de_inferno waypoint graph. Coords radar-local (0..1, approximate starter positions - topology correct, calibrate in-game with ']'). Requires cl_radar_rotate 0 + cl_radar_always_centered 0.",
+  "nodes": {
+    "t_spawn":     [0.50, 0.85],
+    "banana":      [0.68, 0.68],
+    "b_site":      [0.72, 0.45],
+    "second_mid":  [0.55, 0.55],
+    "mid":         [0.48, 0.60],
+    "apps":        [0.34, 0.52],
+    "arch":        [0.42, 0.45],
+    "a_site":      [0.30, 0.32],
+    "pit":         [0.18, 0.30],
+    "library":     [0.38, 0.24],
+    "ct_spawn":    [0.52, 0.28]
+  },
+  "edges": [
+    ["t_spawn", "banana"], ["t_spawn", "mid"], ["banana", "b_site"],
+    ["b_site", "ct_spawn"], ["b_site", "second_mid"], ["mid", "second_mid"],
+    ["mid", "apps"], ["mid", "arch"], ["apps", "a_site"], ["arch", "a_site"],
+    ["a_site", "pit"], ["a_site", "library"], ["a_site", "ct_spawn"],
+    ["library", "ct_spawn"]
+  ],
+  "patrol": ["t_spawn", "banana", "b_site", "second_mid", "mid", "apps",
+             "a_site", "pit", "library", "arch", "ct_spawn"]
+}

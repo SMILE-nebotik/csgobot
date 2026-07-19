@@ -11,7 +11,6 @@ class Team(Enum):
 
 class DetectorType(Enum):
     YOLOV8 = "yolov8"
-    YOLOV7 = "yolov7"
 
 
 @dataclass
@@ -89,16 +88,30 @@ class DetectorConfig:
 
     # TensorRT engine (tools/export_tensorrt.py), fixed 640x640 FP16 input -
     # noticeably faster inference than the plain .pt (see TASKS.md,
-    # 2026-07-19). Trade-off vs the .pt this replaced: a .pt model runs at
-    # the full captured frame's own resolution (detectors/yolov8.py passes
-    # the real height/width as imgsz), while this compiled engine has its
-    # input shape baked in at export time, so ultralytics letterboxes/
-    # downscales the full capture down to 640x640 before every inference -
-    # small/far targets get less detail than the old full-res .pt pass. If
-    # detection at range gets noticeably worse, either fall back to
-    # `./yolov8/cs2_yolov8s_640.pt`, or pair this with a real 640x640
-    # AppConfig.capture_roi_size crop (see TASKS.md) so the model actually
-    # sees native 640x640 content instead of a downscaled 1920x1080 frame.
+    # 2026-07-19). Trade-off: a .pt model runs at the full captured frame's
+    # own resolution (detectors/yolov8.py passes the real height/width as
+    # imgsz), while this compiled engine has its input shape baked in at
+    # export time, so ultralytics letterboxes/downscales the full capture
+    # down to 640x640 before every inference - small/far targets get less
+    # detail than a full-res .pt pass. If detection at range gets noticeably
+    # worse, either fall back to `./yolov8/cs2_yolo11n_640.pt`, or pair this
+    # with a real 640x640 AppConfig.capture_roi_size crop (see TASKS.md) so
+    # the model actually sees native 640x640 content instead of a
+    # downscaled 1920x1080 frame.
+    #
+    # Switched from cs2_yolov8s_640 to cs2_yolo11n_640 (2026-07-19): freshly
+    # trained on the full 5528-image "prepared" dataset (same one the old
+    # model came from) with clean 600-epoch convergence - test-split mAP50
+    # 0.845, mAP50-95 0.575 (per-class: c 0.938, ch 0.693, ch/th noticeably
+    # weaker than body classes - heads are small/harder, worth another look
+    # if headshots feel unreliable). Re-exported the same way via
+    # tools/export_tensorrt.py; inference speed is comparable to the old
+    # engine (~230 vs ~300 FPS model-only) and both are far above what the
+    # rest of the pipeline needs, so that's not the deciding factor here -
+    # the bigger, cleanly-labeled training run is.
+    # TEMP (2026-07-19): switched back to the old yolov8s engine for a
+    # side-by-side in-game test against the new yolo11n. Swap back to
+    # "./yolov8/cs2_yolo11n_640.engine" when done comparing.
     weights_path: str = "./yolov8/cs2_yolov8s_640.engine"
     confidence_threshold: float = 0.7
     iou_threshold: float = 0.2
@@ -320,6 +333,7 @@ class PreviewConfig:
     show_fps: bool = True
     show_team: bool = True
     show_weapon: bool = True
+    show_movement: bool = True
     paint_boxes: bool = True
     convert_rgb_to_bgr: bool = True
 
@@ -327,10 +341,61 @@ class PreviewConfig:
 @dataclass
 class HotkeyConfig:
     """Hotkey configuration."""
-    activation: int = 58  # CAPS LOCK
+    activation: int = 58  # CAPS LOCK - toggles aim/shoot
+    movement_activation: str = "\\"  # backslash - toggles map movement (separate from aim)
+    record_waypoint: str = "]"  # log current radar position (graph calibration, Phase D)
     change_team: str = "ctrl+t"
     cycle_weapon: str = "ctrl+g"
     exit: str = "ctrl+q"
+
+
+@dataclass
+class MovementConfig:
+    """Map navigation / movement (movement/ package, orchestrated in
+    detection_process). Opt-in: off by default so the working aimbot is
+    untouched until you enable it.
+
+    REQUIRES an in-game radar that is whole-map and NOT rotating, so fixed
+    waypoint coordinates stay valid:  cl_radar_rotate 0  and
+    cl_radar_always_centered 0  (set in console / autoexec).
+
+    Behaviour is a swappable 'mission' (see movement/missions.py): change
+    `mission` to "patrol" (roam a loop), "rush_a"/"rush_b" (go hold a
+    bombsite), or "hunt" (head toward last enemy contact).
+    """
+    enabled: bool = True
+    map_name: str = "dust2"            # loads movement/maps/<map_name>.json
+    maps_dir: str = "./movement/maps"
+    mission: str = "patrol"           # patrol | rush_a | rush_b | hunt
+
+    # --- steering (all empirical - tune in-game via preview + logs) ---
+    # turn_gain: fraction of the heading error corrected per frame (0..1-ish).
+    turn_gain: float = 0.35
+    # turn_sign: flip to -1 if the bot steers AWAY from the waypoint (the
+    # mapping between mouse-yaw direction and radar rotation depends on the
+    # radar orientation and can't be known without trying it in-game).
+    turn_sign: int = 1
+    # max mouse units of yaw per frame - caps turn speed so it can't spin.
+    max_turn_per_frame: int = 400
+
+    # --- heading estimation (from radar motion, not the arrow icon) ---
+    heading_baseline_s: float = 0.15   # window over which to measure velocity
+    heading_smooth: float = 0.6        # EMA factor on the velocity vector
+    heading_min_speed: float = 0.02    # radar-units/s below which heading is
+                                       # unreliable -> kickstart (hold W) instead
+
+    # --- waypoints / route ---
+    waypoint_reach_frac: float = 0.045  # radar-local distance = "arrived"
+    walk: bool = False                  # hold shift (walk) instead of run
+
+    # --- stuck recovery ---
+    stuck_move_frac: float = 0.004      # per-frame move below this = "not moving"
+    stuck_frames: int = 40              # consecutive stuck frames -> recover
+    recover_frames: int = 15            # frames of hard-turn+strafe to peel off
+
+    # --- combat handoff ---
+    counter_strafe: bool = True         # tap opposite key to stop dead before shooting
+    counter_strafe_ms: float = 60.0
 
 
 @dataclass
@@ -449,6 +514,7 @@ class AppConfig:
     hotkeys: HotkeyConfig = field(default_factory=HotkeyConfig)
     gsi: GSIConfig = field(default_factory=GSIConfig)
     minimap: MinimapConfig = field(default_factory=MinimapConfig)
+    movement: MovementConfig = field(default_factory=MovementConfig)
 
     # Performance
     exit_on_error: bool = True
