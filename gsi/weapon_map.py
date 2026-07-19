@@ -87,6 +87,31 @@ GSI_WEAPON_MAP = {
 _KNIFE_PREFIXES = ("weapon_knife", "weapon_bayonet")
 
 
+# Magazine (clip) size per canonical weapon name - used to reload at a
+# FRACTION of the mag (e.g. half) instead of a fixed round count, so the
+# threshold scales with the gun (AK 30 -> reload under ~15; M4A1-S 20 -> ~10).
+MAG_SIZE = {
+    # pistols
+    "glock": 20, "p2000": 13, "usp": 12, "p250": 13, "fiveseven": 20,
+    "tec9": 18, "cz75": 12, "deagle": 7, "elite": 30, "r8": 8,
+    # smgs
+    "mac10": 30, "mp9": 30, "mp7": 30, "mp5sd": 30, "ump45": 25,
+    "p90": 50, "bizon": 64,
+    # rifles
+    "ak47": 30, "m4a4": 30, "m4a1": 20, "aug": 30, "sg553": 30,
+    "galil": 35, "famas": 25,
+    # snipers
+    "ssg08": 10, "awp": 5, "g3sg1": 20, "scar20": 20,
+    # heavy
+    "nova": 8, "xm1014": 7, "mag7": 5, "sawedoff": 7, "m249": 100, "negev": 150,
+}
+
+
+def mag_size(name: str, default: int = 30) -> int:
+    """Full magazine size for a canonical weapon name (default 30 if unknown)."""
+    return MAG_SIZE.get(name, default)
+
+
 def gsi_weapon_to_name(gsi_name: str) -> str:
     """Return the canonical short name for a GSI weapon name, or 'none' if
     there's no data yet or the name is genuinely unrecognized. Does NOT

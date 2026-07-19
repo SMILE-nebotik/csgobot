@@ -41,6 +41,7 @@ from aiming import FOVMouseMovement, TargetSelector, RecoilManager
 from aiming.one_euro_filter import OneEuroFilter2D
 from aiming.minimap import MinimapReader
 from gsi import run_gsi_server
+from gsi.weapon_map import mag_size
 
 # Pixel jump in a target's aim point (frame to frame) large enough that we
 # treat it as a different target rather than the same one moving/jittering -
@@ -135,16 +136,24 @@ class CS2Bot:
             "ammo_clip": -1,
             "ammo_reserve": -1,
             "weapon_reloading": False,
+            "health": None,        # from GSI; drives the damage-scan reaction
+            "nav_scan": False,     # bot is sweeping to find an unseen attacker
             # Whether RecoilManager has a loaded spray pattern for the
             # current weapon (pistols/snipers/shotguns don't) - see
             # RecoilManager.set_weapon / has_pattern in aiming/recoil.py.
             "weapon_has_pattern": False,
             # Player position on the minimap (Phase 6), or None if not found.
             "minimap_pos": None,
+            # Player facing angle (deg, radar space) from the FOV cone, or None.
+            "facing_deg": None,
             # Map-movement state (separate toggle from aim, on '\\').
             "movement_activated": False,
-            "nav_state": "idle",   # idle | navigate | kickstart | recover | engage
-            "nav_target": None,    # current waypoint node name
+            "nav_state": "idle",   # idle | navigate | kickstart | recover | turn | engage
+            "nav_target": None,    # current goal callout name
+            "nav_route": None,     # remaining route points (radar-local) for preview
+            # Audio-orientation foundation (audio/capture.py, opt-in).
+            "audio_bearing": None,  # -1 left .. +1 right, or None if too quiet
+            "audio_level": 0.0,
         })
 
         # Waypoint-record cursor (record-waypoint hotkey walks node names).
@@ -336,6 +345,16 @@ class CS2Bot:
                 )
             )
 
+        if self.config.audio.enabled:
+            from audio import run_audio_capture
+            self.processes.append(
+                multiprocessing.Process(
+                    target=run_audio_capture,
+                    args=(self.shared_state, self.stop_event, self.config),
+                    name="AudioProcess",
+                )
+            )
+
         if self.config.preview.enabled:
             self.processes.append(
                 multiprocessing.Process(
@@ -519,6 +538,10 @@ def detection_process(
             hsv_low=config.minimap.player_hsv_low,
             hsv_high=config.minimap.player_hsv_high,
             min_area=config.minimap.min_area,
+            cone_window_px=config.minimap.cone_window_px,
+            cone_s_max=config.minimap.cone_s_max,
+            cone_v_min=config.minimap.cone_v_min,
+            cone_min_px=config.minimap.cone_min_px,
         )
 
     # Constant translation from capture_region-local coordinates to
@@ -593,6 +616,15 @@ def detection_process(
         logger.warning("No keyboard backend available (auto-reload off)")
     last_reload_time = 0.0
 
+    # Damage-scan state: sweep the view to find an unseen attacker on a GSI
+    # health drop (see AimConfig.damage_scan).
+    prev_health = None
+    scan_frames_left = 0
+    last_scan_time = 0.0
+    # Engage grace: keep aim in full control of the mouse for a few frames
+    # after a target blinks out, so movement can't steal the camera mid-fight.
+    engage_grace_left = 0
+
     # Map navigation (movement/ package). Needs both a keyboard backend (WASD)
     # and config.movement.enabled; otherwise stays off and the aimbot behaves
     # exactly as before.
@@ -606,11 +638,28 @@ def detection_process(
             graph_path = os.path.join(
                 config.movement.maps_dir, f"{config.movement.map_name}.json")
             graph = WaypointGraph.from_json(graph_path)
+            # Wall-aware navmesh (optional). map_name is like "dust2"; the
+            # navmesh file uses the full "de_dust2" name.
+            navmesh = None
+            if config.movement.source == "navmesh":
+                from movement.navmesh import NavMesh
+                nm_name = config.movement.map_name
+                if not nm_name.startswith(("de_", "cs_", "ar_")):
+                    nm_name = "de_" + nm_name
+                nm_path = os.path.join(config.movement.navdata_dir, f"{nm_name}_navmesh.json")
+                if os.path.exists(nm_path):
+                    navmesh = NavMesh.from_json(nm_path)
+                else:
+                    logger.warning(f"navmesh source set but {nm_path} missing - "
+                                   f"run tools/extract_nav.py --map {nm_name}; "
+                                   f"falling back to waypoint graph.")
             navigator = MapNavigator(
-                graph, build_mission(config.movement.mission), fov_mouse, config.movement)
+                graph, build_mission(config.movement.mission), fov_mouse,
+                config.movement, navmesh=navmesh)
             logger.info(
                 f"Movement enabled: map={config.movement.map_name}, "
-                f"mission={config.movement.mission}, nodes={len(graph.nodes)}")
+                f"mission={config.movement.mission}, "
+                f"source={'navmesh(%d areas)' % len(navmesh) if navmesh else 'waypoints'}")
         except Exception as e:
             logger.error(f"Movement init failed (movement disabled): {e}")
             navigator = None
@@ -895,9 +944,12 @@ def detection_process(
             reloading = state.get("weapon_reloading", False)
             now = time.perf_counter()
             no_enemies = not target_selector.filter_enemies(detections)
+            # Threshold = fraction of THIS weapon's full magazine (per-gun).
+            threshold = max(1, int(mag_size(current_weapon)
+                                   * config.aim.auto_reload.reload_fraction))
             if (
                 ammo_clip is not None and ammo_clip >= 0
-                and ammo_clip < config.aim.auto_reload.min_ammo
+                and ammo_clip < threshold
                 and ammo_reserve > 0
                 and not reloading
                 and no_enemies
@@ -906,33 +958,90 @@ def detection_process(
                 keyboard_ctl.tap(config.aim.auto_reload.key)
                 last_reload_time = now
                 logger.info(
-                    f"Auto-reload (clip {ammo_clip} < {config.aim.auto_reload.min_ammo}, "
-                    f"reserve {ammo_reserve}, no enemies)"
+                    f"Auto-reload {current_weapon} (clip {ammo_clip} < {threshold} "
+                    f"= half of {mag_size(current_weapon)}, reserve {ammo_reserve})"
                 )
 
-        # Minimap: locate the player blip on the radar (position only; the
-        # preview overlays the search box + point so it can be calibrated).
+        # Minimap: locate the player blip on the radar + read the FOV cone for
+        # true facing (drives steering; without it the navigator only guessed
+        # heading from motion, which moved erratically).
         minimap_pos = None
+        facing_deg = None
         if minimap_reader is not None:
             minimap_pos = minimap_reader.read(img)
+            facing_deg = minimap_reader.read_facing(img, minimap_pos)
             state_writes["minimap_pos"] = minimap_pos
+            state_writes["facing_deg"] = facing_deg
+
+        # --- Damage scan: shot from an unseen angle -> sweep to find them ---
+        # On a GSI health drop while the bot is active with NO enemy on screen,
+        # turn the view to look for the attacker. Aborts instantly if a target
+        # appears (the aim block already engaged it this frame). Owns the mouse
+        # while sweeping, so navigation yields (below).
+        # Engage priority: while a target is seen (or was just seen, within the
+        # grace window) the aim block owns the mouse and movement/scan yield -
+        # so aiming/shooting never fights navigation for the camera, even if
+        # detection blinks for a frame.
+        if activated.is_set() and target is not None:
+            engage_grace_left = config.aim.engage_grace_frames
+        elif engage_grace_left > 0:
+            engage_grace_left -= 1
+        engaging = activated.is_set() and (target is not None or engage_grace_left > 0)
+
+        hp = state.get("health")
+
+        # Death / respawn: dump the stale route so navigation rebuilds fresh
+        # from the new spawn (fixes the bugged "two routes / wrong route after
+        # death"). The navigator also self-resets on the respawn position jump;
+        # this GSI-based check covers respawns too close to catch by position.
+        if hp is not None and prev_health is not None and navigator is not None:
+            if (prev_health > 0 and hp == 0) or (prev_health == 0 and hp > 0):
+                navigator.reset()
+                if held_keys:
+                    _release_all_keys(keyboard_ctl, held_keys)
+                scan_frames_left = 0
+
+        scanning = False
+        if config.aim.damage_scan.enabled:
+            now_s = time.perf_counter()
+            if (activated.is_set() and not engaging and hp is not None
+                    and prev_health is not None
+                    and 0 < hp < prev_health and scan_frames_left == 0
+                    and now_s - last_scan_time >= config.aim.damage_scan.cooldown_s):
+                scan_frames_left = config.aim.damage_scan.frames
+                last_scan_time = now_s
+                logger.info(f"Damage {prev_health}->{hp}, no enemy visible - scanning")
+        if hp is not None:
+            prev_health = hp
+        if scan_frames_left > 0:
+            if engaging or not activated.is_set():
+                scan_frames_left = 0        # found them / disengaged
+            else:
+                mouse.move_relative(
+                    int(config.aim.damage_scan.yaw_per_frame
+                        * config.aim.damage_scan.direction), 0)
+                scan_frames_left -= 1
+                scanning = True
+        state_writes["nav_scan"] = scanning
 
         # --- Map movement orchestration (state machine) ---
         # Mutually exclusive with aiming per frame: ENGAGE (aim active AND an
         # enemy is locked) always beats NAVIGATE, so only one of them ever
-        # moves the mouse in a given frame. When engaging we release WASD and
-        # (on the navigate->engage transition) counter-strafe to a dead stop
-        # for an accurate shot; the existing aim/shoot block above owns the
-        # mouse. When navigating, the navigator owns the mouse (yaw steering).
-        nav_state = "idle"
+        # moves the mouse in a given frame. A damage SCAN sits between them
+        # (above): it owns the mouse when triggered, so navigation yields.
+        # When engaging we release WASD and (on the navigate->engage
+        # transition) counter-strafe to a dead stop for an accurate shot; the
+        # aim/shoot block owns the mouse. When navigating, the navigator does.
+        nav_state = "scan" if scanning else "idle"
         nav_target = None
+        nav_route = None
         if navigator is not None:
             h_img, w_img = img.shape[:2]
             radar_pos = minimap_reader.to_radar_local(minimap_pos, w_img, h_img)
-            engaging = activated.is_set() and target is not None
+            # engaging (with grace) computed above - aim owns the mouse then.
             move_on = movement_activated.is_set()
 
-            if not move_on or engaging or radar_pos is None:
+            if not move_on or engaging or scanning or radar_pos is None:
                 if held_keys:
                     if engaging and was_navigating and config.movement.counter_strafe:
                         _counter_strafe(keyboard_ctl, last_move_keys,
@@ -940,9 +1049,9 @@ def detection_process(
                     _release_all_keys(keyboard_ctl, held_keys)
                 navigator.stop()
                 was_navigating = False
-                nav_state = "engage" if engaging else "idle"
+                nav_state = "engage" if engaging else ("scan" if scanning else "idle")
             else:
-                cmd = navigator.update(radar_pos, time.perf_counter())
+                cmd = navigator.update(radar_pos, time.perf_counter(), facing_deg=facing_deg)
                 _apply_keys(keyboard_ctl, held_keys, cmd.keys)
                 if cmd.yaw:
                     mouse.move_relative(int(cmd.yaw), 0)
@@ -950,9 +1059,11 @@ def detection_process(
                 was_navigating = True
                 nav_state = cmd.state
                 nav_target = navigator.target
+                nav_route = navigator.route_points()
 
         state_writes["nav_state"] = nav_state
         state_writes["nav_target"] = nav_target
+        state_writes["nav_route"] = nav_route
 
         # Update FPS
         current_fps = fps()
@@ -1003,14 +1114,24 @@ def preview_process(
     # radar (to calibrate node coordinates). Independent of movement.enabled -
     # you want to SEE the graph while tuning even before turning movement on.
     nav_graph = None
+    nav_mesh = None
     try:
         from movement import WaypointGraph
         graph_path = os.path.join(
             config.movement.maps_dir, f"{config.movement.map_name}.json")
         if os.path.exists(graph_path):
             nav_graph = WaypointGraph.from_json(graph_path)
+        # Also load the navmesh so the overlay shows the ACCURATE walkable
+        # mesh (aligned to the radar), not just the coarse hand graph.
+        from movement.navmesh import NavMesh
+        nm_name = config.movement.map_name
+        if not nm_name.startswith(("de_", "cs_", "ar_")):
+            nm_name = "de_" + nm_name
+        nm_path = os.path.join(config.movement.navdata_dir, f"{nm_name}_navmesh.json")
+        if os.path.exists(nm_path):
+            nav_mesh = NavMesh.from_json(nm_path)
     except Exception as e:
-        logger.warning(f"Could not load waypoint graph for overlay: {e}")
+        logger.warning(f"Could not load nav graph/mesh for overlay: {e}")
 
     while not stop_event.is_set():
         try:
@@ -1026,7 +1147,7 @@ def preview_process(
         if config.preview.show_fps:
             fps_text = f"FPS: {state.get('fps', 0):.1f}"
             cv2.putText(
-                img, fps_text, (20, 50),
+                img, fps_text, (310, 50),
                 font, 1.0, (0, 255, 0), 2, cv2.LINE_AA,
             )
 
@@ -1035,7 +1156,7 @@ def preview_process(
             team = state.get("team", "ct").upper()
             color = (245, 185, 115) if team == "CT" else (0, 208, 247)
             cv2.putText(
-                img, f"Team: {team}", (20, 90),
+                img, f"Team: {team}", (310, 90),
                 font, 1.0, color, 2, cv2.LINE_AA,
             )
 
@@ -1051,7 +1172,7 @@ def preview_process(
 
             if not is_active:
                 cv2.putText(
-                    img, "BOT: OFF (CAPS LOCK to activate)", (20, 130),
+                    img, "BOT: OFF (CAPS LOCK to activate)", (310, 130),
                     font, 1.0, (128, 128, 128), 2, cv2.LINE_AA,
                 )
             else:
@@ -1080,13 +1201,13 @@ def preview_process(
 
                 cv2.putText(
                     img, f"BOT: ON | Weapon: {weapon}{ammo_str} - {recoil_status}",
-                    (20, 130), font, 1.0, color, 2, cv2.LINE_AA,
+                    (310, 130), font, 1.0, color, 2, cv2.LINE_AA,
                 )
 
                 # Reload indicator while GSI reports the weapon reloading.
                 if state.get("weapon_reloading"):
                     cv2.putText(
-                        img, "RELOAD", (20, 170),
+                        img, "RELOAD", (310, 170),
                         font, 1.0, (0, 215, 255), 2, cv2.LINE_AA,
                     )
 
@@ -1102,7 +1223,22 @@ def preview_process(
                     move_text, mcolor = f"MOVE: ON [{nav_state}{tgt}]", (0, 255, 0)
             else:
                 move_text, mcolor = "MOVE: OFF (\\ to activate)", (128, 128, 128)
-            cv2.putText(img, move_text, (20, 210), font, 1.0, mcolor, 2, cv2.LINE_AA)
+            cv2.putText(img, move_text, (310, 210), font, 1.0, mcolor, 2, cv2.LINE_AA)
+
+        # Audio-orientation indicator (foundation): shows which side sound is
+        # coming from and how loud. Verifies capture works and hints where an
+        # unseen enemy is (turn-toward-sound is a later step).
+        if config.preview.show_audio:
+            b = state.get("audio_bearing")
+            lvl = state.get("audio_level", 0.0) or 0.0
+            if b is None:
+                atext, acol = f"SOUND: -- (level {lvl:.2f})", (128, 128, 128)
+            else:
+                side = "RIGHT" if b > 0.15 else ("LEFT" if b < -0.15 else "center")
+                arrow = ">>" if b > 0.15 else ("<<" if b < -0.15 else "||")
+                atext = f"SOUND: {arrow} {side} ({b:+.2f}, level {lvl:.2f})"
+                acol = (0, 255, 0) if lvl > 0.1 else (0, 165, 255)
+            cv2.putText(img, atext, (310, 250), font, 1.0, acol, 2, cv2.LINE_AA)
 
         # Minimap calibration overlay: the search box (tune rect_frac) and
         # the detected player blip (tune the HSV range until the marker sits
@@ -1114,25 +1250,38 @@ def preview_process(
             y0 = int(config.minimap.top_frac * h)
             cv2.rectangle(img, (x0, y0), (x0 + size_px, y0 + size_px), (255, 255, 0), 1)
 
-            # Waypoint graph overlay (for calibrating node coords vs the real
-            # map): edges as thin lines, nodes as dots+labels, current target
-            # highlighted. radar-local (0..1) -> frame px inside the radar box.
-            if nav_graph is not None and config.preview.show_movement:
-                def _rl_to_px(p):
-                    return (int(x0 + p[0] * size_px), int(y0 + p[1] * size_px))
-                for a, nbrs in nav_graph.adj.items():
-                    for b in nbrs:
-                        if a < b:  # draw each undirected edge once
-                            cv2.line(img, _rl_to_px(nav_graph.pos(a)),
-                                     _rl_to_px(nav_graph.pos(b)), (180, 180, 180), 1, cv2.LINE_AA)
-                tgt_name = state.get("nav_target")
-                for name, npos in nav_graph.nodes.items():
-                    ppx = _rl_to_px(npos)
-                    is_tgt = (name == tgt_name)
-                    ncol = (0, 255, 255) if is_tgt else (0, 140, 255)
-                    cv2.circle(img, ppx, 4 if is_tgt else 3, ncol, -1)
-                    cv2.putText(img, name, (ppx[0] + 4, ppx[1] - 4),
-                                font, 0.35, ncol, 1, cv2.LINE_AA)
+            def _rl_to_px(p):
+                return (int(x0 + p[0] * size_px), int(y0 + p[1] * size_px))
+
+            if config.preview.show_movement:
+                # Accurate navmesh: draw walkable areas as tiny faint dots.
+                # These are aligned to the real radar (unlike the coarse hand
+                # graph), so you can see the mesh actually covers the map.
+                if nav_mesh is not None:
+                    for a in nav_mesh.areas:
+                        cv2.circle(img, _rl_to_px(a), 1, (60, 160, 60), -1)
+
+                # Live wall-aware route (magenta, thick) the bot is walking.
+                route = state.get("nav_route")
+                if route and len(route) >= 2:
+                    for i in range(len(route) - 1):
+                        cv2.line(img, _rl_to_px(route[i]), _rl_to_px(route[i + 1]),
+                                 (255, 0, 255), 2, cv2.LINE_AA)
+
+                # Coarse callout labels ONLY in waypoint mode (no navmesh).
+                # With a navmesh, goals come from the mesh (correct positions),
+                # so the hand-guessed callout coords aren't drawn - they were
+                # wrong (e.g. t_spawn at the top when it's at the bottom).
+                if nav_graph is not None and nav_mesh is None:
+                    tgt_name = state.get("nav_target")
+                    for name, npos in nav_graph.nodes.items():
+                        ppx = _rl_to_px(npos)
+                        is_tgt = (name == tgt_name)
+                        ncol = (0, 255, 255) if is_tgt else (0, 140, 255)
+                        cv2.circle(img, ppx, 3 if is_tgt else 2, ncol, -1)
+                        if is_tgt:
+                            cv2.putText(img, name, (ppx[0] + 4, ppx[1] - 4),
+                                        font, 0.4, ncol, 1, cv2.LINE_AA)
 
             pos = state.get("minimap_pos")
             if pos:
@@ -1140,6 +1289,15 @@ def preview_process(
                 cv2.circle(img, (px, py), 5, (0, 0, 255), 2)
                 cv2.putText(img, "player", (px + 8, py + 4),
                             font, 0.6, (0, 0, 255), 1, cv2.LINE_AA)
+                # Facing ray from the FOV cone - should point where the player
+                # actually looks in-game (live check that facing is read right).
+                facing = state.get("facing_deg")
+                if facing is not None:
+                    import math as _m
+                    ex = int(px + 22 * _m.cos(_m.radians(facing)))
+                    ey = int(py + 22 * _m.sin(_m.radians(facing)))
+                    cv2.arrowedLine(img, (px, py), (ex, ey), (0, 255, 0), 2,
+                                    cv2.LINE_AA, tipLength=0.35)
 
         # Convert color if needed
         if config.preview.convert_rgb_to_bgr:

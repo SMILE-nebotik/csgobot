@@ -42,6 +42,10 @@ class MinimapReader:
         hsv_low: Tuple[int, int, int],
         hsv_high: Tuple[int, int, int],
         min_area: float = 4.0,
+        cone_window_px: int = 20,
+        cone_s_max: int = 70,
+        cone_v_min: int = 180,
+        cone_min_px: int = 3,
     ):
         self.left_frac = left_frac
         self.top_frac = top_frac
@@ -49,6 +53,15 @@ class MinimapReader:
         self.hsv_low = np.array(hsv_low, dtype=np.uint8)
         self.hsv_high = np.array(hsv_high, dtype=np.uint8)
         self.min_area = min_area
+        # Facing-cone detection (read_facing): the local player marker is a
+        # cyan dot PLUS a white translucent FOV wedge pointing where the
+        # player looks. The wedge is low-saturation/high-value, distinct from
+        # the high-saturation dot - so near the dot we grab (S<cone_s_max,
+        # V>cone_v_min) pixels and take their centroid direction.
+        self.cone_window_px = cone_window_px
+        self.cone_s_max = cone_s_max
+        self.cone_v_min = cone_v_min
+        self.cone_min_px = cone_min_px
 
     def rect_pixels(self, frame_w: int, frame_h: int) -> Tuple[int, int, int, int]:
         """The radar search rectangle in pixel coords (x0, y0, x1, y1) -
@@ -80,6 +93,50 @@ class MinimapReader:
             return None
         return (lx, ly)
 
+    def read_facing(self, frame: np.ndarray,
+                    dot_frame_frac: Optional[Tuple[float, float]]) -> Optional[float]:
+        """Return the player's facing angle in degrees (radar/screen space:
+        0 = +x/east/right, +90 = +y/down/south - the SAME convention the
+        navigator uses for headings), or None if the FOV cone can't be found.
+
+        The white FOV wedge sits right next to the cyan position dot and
+        points where the player looks. We search a small window centred on the
+        already-detected dot for low-saturation/high-value (whitish) pixels,
+        exclude the high-saturation dot itself, and take the direction from the
+        dot to the cone-pixel centroid. Anchoring to the dot is what makes this
+        robust - we never confuse the cone with HUD text or the radar border.
+        """
+        if frame is None or frame.ndim != 3 or dot_frame_frac is None:
+            return None
+        h, w = frame.shape[:2]
+        cx = int(dot_frame_frac[0] * w)
+        cy = int(dot_frame_frac[1] * h)
+        r = self.cone_window_px
+        x0, y0 = max(0, cx - r), max(0, cy - r)
+        x1, y1 = min(w, cx + r), min(h, cy + r)
+        if x1 <= x0 or y1 <= y0:
+            return None
+
+        crop = frame[y0:y1, x0:x1]
+        if crop.shape[2] == 4:
+            crop = crop[:, :, :3]
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        s = hsv[:, :, 1]
+        v = hsv[:, :, 2]
+        # whitish cone pixels, excluding the saturated position dot
+        cone = (s < self.cone_s_max) & (v > self.cone_v_min) & \
+               ~((s > self.hsv_low[1]) & (v > self.hsv_low[2]))
+        ys, xs = np.where(cone)
+        if len(xs) < self.cone_min_px:
+            return None
+        # centroid relative to the dot (window is centred on it, minus the
+        # clamped-edge offset)
+        dx = (xs.mean() + x0) - cx
+        dy = (ys.mean() + y0) - cy
+        if abs(dx) < 1e-6 and abs(dy) < 1e-6:
+            return None
+        return float(np.degrees(np.arctan2(dy, dx)))
+
     def read(self, frame: np.ndarray) -> Optional[Tuple[float, float]]:
         """Return the player blip position as (fx, fy) fractions of the WHOLE
         frame (0..1), or None if not found. Fractions keep it resolution- and
@@ -103,19 +160,40 @@ class MinimapReader:
 
         contours, _ = cv2.findContours(
             mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if not contours:
+        cands = [c for c in contours if cv2.contourArea(c) >= self.min_area]
+        if not cands:
             return None
 
-        biggest = max(contours, key=cv2.contourArea)
-        if cv2.contourArea(biggest) < self.min_area:
-            return None
+        # The bright/saturated mask catches BOTH the local player AND enemy
+        # dots (red on the radar) - picking "largest blob" would sometimes
+        # grab an enemy and wreck position/facing. But only the LOCAL PLAYER
+        # has a white FOV cone next to its dot, so we score each candidate by
+        # how many whitish cone pixels sit around it and pick the one with a
+        # cone. Enemies have none -> never chosen (unless no cone is visible
+        # at all this frame, in which case we fall back to the largest blob).
+        s = hsv[:, :, 1]
+        v = hsv[:, :, 2]
+        cone_mask = (s < self.cone_s_max) & (v > self.cone_v_min)
+        ch, cw = mask.shape
+        r = self.cone_window_px
 
-        m = cv2.moments(biggest)
-        if m["m00"] == 0:
-            return None
-        local_x = m["m10"] / m["m00"]
-        local_y = m["m01"] / m["m00"]
+        best = None            # (cone_score, area, cx, cy)
+        for c in cands:
+            m = cv2.moments(c)
+            if m["m00"] == 0:
+                continue
+            cx = m["m10"] / m["m00"]
+            cy = m["m01"] / m["m00"]
+            xa, ya = max(0, int(cx - r)), max(0, int(cy - r))
+            xb, yb = min(cw, int(cx + r)), min(ch, int(cy + r))
+            cone_score = int(cone_mask[ya:yb, xa:xb].sum())
+            area = cv2.contourArea(c)
+            rank = (cone_score, area)
+            if best is None or rank > (best[0], best[1]):
+                best = (cone_score, area, cx, cy)
 
-        fx = (x0 + local_x) / w
-        fy = (y0 + local_y) / h
+        if best is None:
+            return None
+        fx = (x0 + best[2]) / w
+        fy = (y0 + best[3]) / h
         return (fx, fy)

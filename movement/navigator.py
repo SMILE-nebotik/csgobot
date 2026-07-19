@@ -46,27 +46,59 @@ def _wrap180(a: float) -> float:
 
 
 class MapNavigator:
-    def __init__(self, graph: WaypointGraph, mission: Mission, fov_mouse, config):
+    def __init__(self, graph: WaypointGraph, mission: Mission, fov_mouse, config,
+                 navmesh=None):
         self.graph = graph
         self.mission = mission
         self.fov = fov_mouse
         self.cfg = config
+        # Optional NavMesh (movement/navmesh.py): when present, BOTH the route
+        # AND the patrol goals come from the real mesh - the hand-authored
+        # coarse graph (movement/maps/*.json) had guessed, wrong coordinates
+        # (e.g. t_spawn placed at the top when it's at the bottom), so we don't
+        # trust it for goals when a mesh is available.
+        self.navmesh = navmesh
 
-        self.path: List[str] = []
-        self.path_i: int = 0
+        # Navmesh-derived patrol goals (correct walkable spots, ping-ponged).
+        self._nav_patrol: List[Tuple[float, float]] = []
+        self._patrol_i = 0
+        self._patrol_dir = 1
+        if self.navmesh is not None:
+            from .missions import PatrolMission
+            if isinstance(self.mission, PatrolMission):
+                self._nav_patrol = self.navmesh.patrol_points(
+                    getattr(self.cfg, "patrol_points", 12))
+
+        # Active route as a list of radar-local POINTS to walk through, plus
+        # a label for the goal we're heading to (for the preview).
+        self._route: List[Tuple[float, float]] = []
+        self._route_i: int = 0
+        self._goal_name: Optional[str] = None
 
         self._hist: deque = deque()          # (t, x, y)
         self._vel = (0.0, 0.0)               # EMA-smoothed radar velocity
         self._stuck_frames = 0
         self._recover_frames = 0
         self._last_stuck_pos: Optional[Tuple[float, float]] = None
+        self._facing_ema: Optional[float] = None  # smoothed facing angle
+        self._turning = False                # turn-in-place hysteresis state
+        self._yaw_ema = 0.0                  # smoothed yaw output
+        self._last_pos: Optional[Tuple[float, float]] = None  # for teleport detect
 
     # ---- introspection for preview ----
     @property
     def target(self) -> Optional[str]:
-        if 0 <= self.path_i < len(self.path):
-            return self.path[self.path_i]
+        """Named callout we're heading to (for display)."""
+        return self._goal_name
+
+    def _cur_point(self) -> Optional[Tuple[float, float]]:
+        if 0 <= self._route_i < len(self._route):
+            return self._route[self._route_i]
         return None
+
+    def route_points(self) -> List[Tuple[float, float]]:
+        """Remaining route points (for the preview overlay)."""
+        return self._route[self._route_i:]
 
     # ---- lifecycle ----
     def stop(self) -> NavCommand:
@@ -80,8 +112,9 @@ class MapNavigator:
         return NavCommand(keys=set(), yaw=0, state="idle")
 
     def reset_route(self) -> None:
-        self.path = []
-        self.path_i = 0
+        self._route = []
+        self._route_i = 0
+        self._goal_name = None
 
     # ---- helpers ----
     def _update_velocity(self, pos, now):
@@ -102,46 +135,120 @@ class MapNavigator:
                      a * raw[1] + (1 - a) * self._vel[1])
         return self._vel
 
-    def _ensure_path(self, pos):
-        """Make sure self.target is a valid node to walk toward; pick a new
-        goal from the mission when the route is empty/finished."""
-        if self.target is not None:
+    def _smooth_yaw(self, yaw: float) -> int:
+        """Low-pass the mouse yaw so turns ease in/out instead of snapping -
+        the main source of the remaining jerkiness."""
+        self._yaw_ema = (self.cfg.yaw_smooth * yaw
+                         + (1 - self.cfg.yaw_smooth) * self._yaw_ema)
+        return int(self._yaw_ema)
+
+    def reset(self) -> None:
+        """Public: forget everything and rebuild from scratch next frame
+        (called on death/respawn from the main loop)."""
+        self._full_reset()
+        self._last_pos = None
+
+    def _full_reset(self) -> None:
+        """Drop all motion state (route, heading, velocity, yaw). Used on a
+        detected teleport/respawn so nothing stale carries over."""
+        self.reset_route()
+        self._hist.clear()
+        self._vel = (0.0, 0.0)
+        self._facing_ema = None
+        self._turning = False
+        self._yaw_ema = 0.0
+        self._stuck_frames = 0
+        self._recover_frames = 0
+        self._last_stuck_pos = None
+
+    def _smooth_facing(self, facing: Optional[float]) -> Optional[float]:
+        """Damp the (jumpy) cone-read facing: EMA on the angle, and reject
+        one-frame ~flips (noise) so the character doesn't jerk. Keeps the last
+        good value when facing is momentarily lost."""
+        if facing is None:
+            return self._facing_ema
+        if self._facing_ema is None:
+            self._facing_ema = facing
+            return facing
+        diff = _wrap180(facing - self._facing_ema)
+        if abs(diff) > self.cfg.facing_flip_reject_deg:
+            # implausible jump for one frame - damp hard instead of following
+            diff *= 0.15
+        self._facing_ema = _wrap180(self._facing_ema + self.cfg.facing_smooth * diff)
+        return self._facing_ema
+
+    def _ensure_route(self, pos):
+        """Make sure there's a route to walk; pick a new goal when the route is
+        empty/finished, and build the route to it."""
+        if self._cur_point() is not None:
             return
+
+        # Navmesh patrol: goals are spread-out real walkable areas from the
+        # mesh (correct positions), ping-ponged into laps in both directions.
+        if self._nav_patrol:
+            goal_pt = self._nav_patrol[self._patrol_i]
+            self._goal_name = f"area {self._patrol_i + 1}/{len(self._nav_patrol)}"
+            n = len(self._nav_patrol)
+            self._patrol_i += self._patrol_dir
+            if self._patrol_i >= n:
+                self._patrol_dir = -1
+                self._patrol_i = n - 2 if n >= 2 else 0
+            elif self._patrol_i < 0:
+                self._patrol_dir = 1
+                self._patrol_i = 1 if n >= 2 else 0
+            self._route = self.navmesh.path_points(pos, goal_pt) or [goal_pt]
+            self._route_i = 0
+            return
+
+        # Otherwise use the coarse graph for goal selection (waypoint mode, or
+        # rush/hunt missions - those still need callout coords calibrated).
         start = self.graph.nearest_node(pos)
         goal = self.mission.next_goal(self.graph, start)
-        if goal is None or start is None:
-            self.path, self.path_i = [], 0
+        if goal is None:
+            self.reset_route()
             return
-        self.path = self.graph.shortest_path(start, goal) or [goal]
-        self.path_i = 0
+        self._goal_name = goal
+        goal_pos = self.graph.pos(goal)
+        if self.navmesh is not None:
+            self._route = self.navmesh.path_points(pos, goal_pos) or [goal_pos]
+        else:
+            names = self.graph.shortest_path(start, goal) if start else [goal]
+            self._route = [self.graph.pos(n) for n in (names or [goal])]
+        self._route_i = 0
 
     def _advance_if_reached(self, pos):
-        tgt = self.target
-        if tgt is None:
-            return
-        tx, ty = self.graph.pos(tgt)
-        if hypot(pos[0] - tx, pos[1] - ty) < self.cfg.waypoint_reach_frac:
-            self.path_i += 1
-            if self.target is None:      # finished this route -> new goal
-                self.reset_route()
-                self._ensure_path(pos)
+        # skip past every point already within reach (navmesh points are dense)
+        while self._cur_point() is not None:
+            tx, ty = self._cur_point()
+            if hypot(pos[0] - tx, pos[1] - ty) < self.cfg.waypoint_reach_frac:
+                self._route_i += 1
+            else:
+                break
+        if self._cur_point() is None:      # finished this route -> new goal
+            self.reset_route()
+            self._ensure_route(pos)
 
-    def _steer(self, pos, vel) -> int:
-        tgt = self.target
+    def _steer(self, pos, heading_deg: float) -> Tuple[int, float]:
+        """Yaw (mouse dx) to rotate the view so 'forward' points at the target,
+        plus the absolute heading error in degrees (so the caller can decide
+        to turn in place instead of walking a curve into a wall/orbit).
+        heading_deg is the player's current facing in radar space."""
+        tgt = self._cur_point()
         if tgt is None:
-            return 0
-        tx, ty = self.graph.pos(tgt)
+            return 0, 0.0
+        tx, ty = tgt
         dx, dy = tx - pos[0], ty - pos[1]
         if hypot(dx, dy) < 1e-5:
-            return 0
+            return 0, 0.0
         desired = _angle_deg(dx, dy)
-        heading = _angle_deg(vel[0], vel[1])
-        err = _wrap180(desired - heading)          # how far to rotate view
+        err = _wrap180(desired - heading_deg)      # how far to rotate view
+        if abs(err) < self.cfg.steer_deadzone_deg:
+            return 0, abs(err)                     # good enough - don't jitter
         mouse_units, _ = self.fov.angle_to_mouse(self.cfg.turn_gain * err, 0.0)
         yaw = self.cfg.turn_sign * mouse_units
         cap = self.cfg.max_turn_per_frame
         yaw = max(-cap, min(cap, yaw))
-        return int(yaw)
+        return int(yaw), abs(err)
 
     def _detect_stuck(self, pos):
         if self._last_stuck_pos is None:
@@ -156,13 +263,30 @@ class MapNavigator:
             self._last_stuck_pos = pos
 
     # ---- main ----
-    def update(self, pos: Tuple[float, float], now: float) -> NavCommand:
+    def update(self, pos: Tuple[float, float], now: float,
+               facing_deg: Optional[float] = None) -> NavCommand:
+        """facing_deg: the player's true facing from the radar FOV cone
+        (MinimapReader.read_facing). When available it's used directly for
+        steering - far more reliable than inferring heading from blip motion,
+        which was the root cause of the "moves randomly" behaviour. Velocity-
+        derived heading stays as a fallback for frames where the cone isn't
+        readable."""
+        # Death / respawn / teleport: a big one-frame jump in radar position
+        # means we've been moved (and the route is now stale + heading garbage).
+        # Throw everything away so we rebuild fresh from the new position -
+        # this is what fixes the "after death it keeps an old/second route".
+        if (self._last_pos is not None
+                and hypot(pos[0] - self._last_pos[0], pos[1] - self._last_pos[1])
+                > self.cfg.reset_jump_frac):
+            self._full_reset()
+        self._last_pos = pos
+
         vel = self._update_velocity(pos, now)
-        self._ensure_path(pos)
+        self._ensure_route(pos)
         self._advance_if_reached(pos)
 
-        if self.target is None:
-            return NavCommand(keys=set(), yaw=0, state="idle")
+        if self._cur_point() is None:
+            return NavCommand(keys=set(), yaw=self._smooth_yaw(0), state="idle")
 
         base_keys = {"w"}
         if self.cfg.walk:
@@ -176,14 +300,32 @@ class MapNavigator:
                 self._stuck_frames = 0
             self._recover_frames -= 1
             return NavCommand(keys=base_keys | {"d"},
-                              yaw=int(self.cfg.turn_sign * self.cfg.max_turn_per_frame),
+                              yaw=self._smooth_yaw(self.cfg.turn_sign * self.cfg.max_turn_per_frame),
                               state="recover")
 
-        speed = hypot(vel[0], vel[1])
-        if speed < self.cfg.heading_min_speed:
-            # No reliable heading yet - kickstart: just move forward until the
-            # blip starts moving, then steering kicks in next frames.
-            return NavCommand(keys=base_keys, yaw=0, state="kickstart")
+        # Prefer true facing (from the FOV cone, smoothed); fall back to motion.
+        heading = self._smooth_facing(facing_deg)
+        state = "navigate"
+        if heading is None:
+            speed = hypot(vel[0], vel[1])
+            if speed < self.cfg.heading_min_speed:
+                # No facing AND not moving - kickstart forward until either the
+                # cone becomes readable or the blip starts moving.
+                return NavCommand(keys=base_keys, yaw=self._smooth_yaw(0), state="kickstart")
+            heading = _angle_deg(vel[0], vel[1])
+            state = "navigate(vel)"
 
-        yaw = self._steer(pos, vel)
-        return NavCommand(keys=base_keys, yaw=yaw, state="navigate")
+        yaw, err = self._steer(pos, heading)
+        yaw = self._smooth_yaw(yaw)   # ease turns so the view doesn't snap/jerk
+        # Turn IN PLACE (release W) when the target is well off to the side,
+        # with HYSTERESIS so the walk/turn decision doesn't flicker (which was
+        # a source of the forward-back jerk): enter turning above the
+        # threshold, only resume walking once well below it.
+        if self._turning:
+            if err < self.cfg.turn_in_place_deg - self.cfg.turn_hysteresis_deg:
+                self._turning = False
+        elif err > self.cfg.turn_in_place_deg:
+            self._turning = True
+        if self._turning:
+            return NavCommand(keys=set(), yaw=yaw, state="turn")
+        return NavCommand(keys=base_keys, yaw=yaw, state=state)

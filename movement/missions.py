@@ -39,6 +39,7 @@ class PatrolMission(Mission):
     def __init__(self, loop: Optional[List[str]] = None):
         self._loop = loop
         self._i = 0
+        self._dir = 1   # +1 = forward lap, -1 = reverse lap (alternates)
 
     def _resolve_loop(self, graph: WaypointGraph) -> List[str]:
         if self._loop:
@@ -55,12 +56,18 @@ class PatrolMission(Mission):
         loop = self._resolve_loop(graph)
         if not loop:
             return None
-        goal = loop[self._i % len(loop)]
-        self._i += 1
-        # don't hand back the node we're already standing on - skip ahead
-        if goal == current_node and len(loop) > 1:
-            goal = loop[self._i % len(loop)]
-            self._i += 1
+        n = len(loop)
+        self._i = max(0, min(n - 1, self._i))
+        goal = loop[self._i]
+        # Ping-pong along the loop: one lap in order, the next in reverse
+        # ("один раз круг так, другий так"). Flip direction at each end.
+        self._i += self._dir
+        if self._i >= n:
+            self._dir = -1
+            self._i = n - 2 if n >= 2 else 0
+        elif self._i < 0:
+            self._dir = 1
+            self._i = 1 if n >= 2 else 0
         return goal
 
 

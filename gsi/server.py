@@ -100,6 +100,11 @@ def run_gsi_server(shared_state: dict, stop_event, config) -> None:
                     return
             try:
                 _store(shared_state, parse_active_weapon(payload))
+                # Health (player_state) - drives the damage-scan reaction.
+                ps = (payload.get("player") or {}).get("state") or {}
+                hp = ps.get("health")
+                if hp is not None:
+                    shared_state["health"] = int(hp)
             except Exception as e:  # never let one bad packet kill the server
                 logger.debug(f"GSI parse error: {e}")
 

@@ -146,15 +146,31 @@ class AutoReloadConfig:
     """Automatic reload configuration (needs GSI for the real ammo count).
 
     When enabled and GSI is live, the bot presses `key` to reload once the
-    clip drops below `min_ammo` AND no enemy is currently on screen - so it
-    never reloads mid-fight, only during a lull. `cooldown_s` prevents
-    re-pressing while a reload animation is already playing (GSI's
-    reloading state + the climbing clip also stop repeats).
+    clip drops below `reload_fraction` of the weapon's FULL magazine (so the
+    threshold scales per gun - AK 30 -> ~15, M4A1-S 20 -> ~10) AND no enemy is
+    currently on screen - so it never reloads mid-fight, only during a lull.
+    `cooldown_s` prevents re-pressing while a reload animation is already
+    playing (GSI's reloading state + the climbing clip also stop repeats).
     """
     enabled: bool = True
-    min_ammo: int = 20
+    reload_fraction: float = 0.5   # reload when clip < this * full magazine
     key: str = "r"
     cooldown_s: float = 2.5
+
+
+@dataclass
+class DamageScanConfig:
+    """React to being shot from an unseen angle. When GSI reports the player's
+    health DROP while the bot is active and NO enemy is on screen, sweep the
+    view horizontally to look for the attacker (usually behind). If an enemy
+    comes into view mid-sweep, normal aim takes over instantly. Needs GSI for
+    health. Complements audio orientation - whichever spots the threat first.
+    """
+    enabled: bool = True
+    frames: int = 22            # how many frames the sweep lasts (~0.4s @ 55fps)
+    yaw_per_frame: int = 260    # mouse units/frame; frames*this ~= a ~180 turn
+    direction: int = 1         # +1 sweep right, -1 left (flip if it feels wrong)
+    cooldown_s: float = 1.0     # min gap between sweeps (avoid re-triggering)
 
 
 @dataclass
@@ -308,6 +324,15 @@ class AimConfig:
     # Auto-reload (uses GSI ammo)
     auto_reload: AutoReloadConfig = field(default_factory=AutoReloadConfig)
 
+    # Damage-scan: turn to look when shot by an unseen enemy (uses GSI health)
+    damage_scan: DamageScanConfig = field(default_factory=DamageScanConfig)
+
+    # When a target is seen, aim gets FULL camera control and movement yields.
+    # This many frames of grace after the target blinks out keep aim in control
+    # (so a 1-2 frame detection dropout doesn't let navigation grab the mouse
+    # mid-fight). ~12 frames ≈ 0.2-0.3s.
+    engage_grace_frames: int = 12
+
     @property
     def enemy_classes(self) -> Tuple[str, ...]:
         """Return enemy class names based on current team."""
@@ -334,8 +359,25 @@ class PreviewConfig:
     show_team: bool = True
     show_weapon: bool = True
     show_movement: bool = True
+    show_audio: bool = True
     paint_boxes: bool = True
     convert_rgb_to_bgr: bool = True
+
+
+@dataclass
+class AudioConfig:
+    """Audio-orientation foundation (audio/capture.py, own process). Captures
+    the sink monitor and publishes a coarse left/right bearing from the L/R
+    energy balance. Opt-in; only a foundation - not yet wired into aim/movement.
+
+    If audio_level stays 0 in-game, set monitor_source explicitly from
+    `pactl list sources short` (Bluetooth sink monitors often deliver silence)."""
+    enabled: bool = False
+    monitor_source: Optional[str] = None  # None = default sink's .monitor
+    rate: int = 22050
+    window_ms: float = 100.0
+    level_ref: float = 6000.0   # RMS that maps to level 1.0
+    gate: float = 0.02          # below this level, bearing is reported as None
 
 
 @dataclass
@@ -387,6 +429,25 @@ class MovementConfig:
     # --- waypoints / route ---
     waypoint_reach_frac: float = 0.045  # radar-local distance = "arrived"
     walk: bool = False                  # hold shift (walk) instead of run
+    # If the heading error to the next point exceeds this, turn IN PLACE first
+    # (stop walking) instead of curving toward it - prevents orbiting a nearby
+    # point or curving into a wall. Higher = walks-and-turns for moderate
+    # errors (smoother), only stops to turn for sharp ones.
+    turn_in_place_deg: float = 70.0
+    # Facing/steering stability (the cone-read facing can be jumpy):
+    facing_smooth: float = 0.35      # EMA on facing angle (lower = smoother/laggier)
+    facing_flip_reject_deg: float = 110.0  # ignore one-frame ~flips bigger than this
+    steer_deadzone_deg: float = 7.0  # |error| below this -> no yaw (kills jitter)
+    turn_hysteresis_deg: float = 18.0  # exit turn-in-place this far below the enter threshold
+    yaw_smooth: float = 0.45         # EMA on mouse yaw -> smooth (non-jerky) turns
+    # Big one-frame jump in the player's radar position = death/respawn/teleport
+    # -> throw away the stale route and rebuild from the new spot.
+    reset_jump_frac: float = 0.15
+    # Path source: "navmesh" uses the CS2 nav mesh (movement/navdata/<map>_
+    # navmesh.json via tools/extract_nav.py) for wall-aware routing; "waypoints"
+    # uses the coarse hand graph (movement/maps/<map>.json) with straight edges.
+    source: str = "navmesh"
+    navdata_dir: str = "./movement/navdata"
 
     # --- stuck recovery ---
     stuck_move_frac: float = 0.004      # per-frame move below this = "not moving"
@@ -443,6 +504,15 @@ class MinimapConfig:
     player_hsv_low: Tuple[int, int, int] = (0, 200, 150)
     player_hsv_high: Tuple[int, int, int] = (179, 255, 255)
     min_area: float = 4.0
+    # Facing detection from the white FOV cone next to the player dot
+    # (MinimapReader.read_facing). Measured on a real screenshot: the cone is
+    # low-saturation/high-value (S<70, V>180) and sits within ~20px of the
+    # dot; facing came out -5.7deg (east), matching the visual. Tune via the
+    # preview's green facing-ray if it points wrong.
+    cone_window_px: int = 20
+    cone_s_max: int = 70
+    cone_v_min: int = 180
+    cone_min_px: int = 3
 
 
 @dataclass
@@ -515,6 +585,7 @@ class AppConfig:
     gsi: GSIConfig = field(default_factory=GSIConfig)
     minimap: MinimapConfig = field(default_factory=MinimapConfig)
     movement: MovementConfig = field(default_factory=MovementConfig)
+    audio: AudioConfig = field(default_factory=AudioConfig)
 
     # Performance
     exit_on_error: bool = True
