@@ -129,6 +129,22 @@ class RecoilConfig:
 
 
 @dataclass
+class AutoReloadConfig:
+    """Automatic reload configuration (needs GSI for the real ammo count).
+
+    When enabled and GSI is live, the bot presses `key` to reload once the
+    clip drops below `min_ammo` AND no enemy is currently on screen - so it
+    never reloads mid-fight, only during a lull. `cooldown_s` prevents
+    re-pressing while a reload animation is already playing (GSI's
+    reloading state + the climbing clip also stop repeats).
+    """
+    enabled: bool = True
+    min_ammo: int = 20
+    key: str = "r"
+    cooldown_s: float = 2.5
+
+
+@dataclass
 class AimConfig:
     """Aiming behavior configuration."""
     # Team settings
@@ -136,6 +152,24 @@ class AimConfig:
 
     # Target priority
     prioritize_heads: bool = True
+
+    # Sticky-lock persistence (see aiming/target_selector.py). Once the bot
+    # commits to an enemy it keeps engaging THAT enemy until it's actually
+    # gone, instead of hopping to whoever is momentarily nearest - which is
+    # what made it "harass" several on-screen bots without finishing any.
+    # - relock_radius: how far (px) a detection can be from last frame's
+    #   locked center to still count as the same enemy. Wide enough to also
+    #   span that enemy's separate body<->head boxes (so head/body switching
+    #   still works within the lock). Too large and two enemies brushing
+    #   past each other can hand the lock over; too small and a fast-moving
+    #   target slips the lock every frame.
+    # - lock_grace_frames: how many consecutive frames the locked enemy may
+    #   go unmatched (detection dropout, briefly occluded, mid-death) before
+    #   the lock is released and a new target may be acquired. Higher =
+    #   stickier (rides out longer dropouts, but also lingers on a target
+    #   that just died before moving on); lower = lets go sooner.
+    relock_radius: float = 180.0
+    lock_grace_frames: int = 6
 
     # Beyond this, always go for the body instead of the head, regardless of
     # tap_burst_ms/burst timing. Angular (degrees), not flat pixels - a head
@@ -238,7 +272,10 @@ class AimConfig:
     # trigger discipline a real player uses to control spray, instead of
     # relying entirely on recoil.multiplier being tuned exactly right. None
     # = old behavior, hold until out of range/target lost.
-    burst_fire_ms: Optional[float] = 400.0
+    # Lowered from 400 (2026-07-19): held the trigger noticeably too long
+    # before the forced pause / second burst attempt - shorter bursts spray
+    # fewer bullets before recoil accumulates too far off-target anyway.
+    burst_fire_ms: Optional[float] = 250.0
     burst_pause_ms: float = 120.0
 
     # Auto-shoot settings
@@ -254,6 +291,9 @@ class AimConfig:
 
     # Recoil compensation
     recoil: RecoilConfig = field(default_factory=RecoilConfig)
+
+    # Auto-reload (uses GSI ammo)
+    auto_reload: AutoReloadConfig = field(default_factory=AutoReloadConfig)
 
     @property
     def enemy_classes(self) -> Tuple[str, ...]:
@@ -291,6 +331,70 @@ class HotkeyConfig:
     change_team: str = "ctrl+t"
     cycle_weapon: str = "ctrl+g"
     exit: str = "ctrl+q"
+
+
+@dataclass
+class MinimapConfig:
+    """Radar/minimap player-position reader (aiming/minimap.py).
+
+    First step toward map movement - only LOCATES the player blip on the
+    radar (no movement yet). Defaults below were measured directly off a
+    real 1920x1080 CS2 screenshot (Dust2, default HUD radar scale/position,
+    2026-07-19) via pixel-level analysis - not guessed placeholders. If your
+    HUD scale/resolution/radar settings differ, re-tune against the preview
+    overlay (it draws both the search box and the detected point live).
+    """
+    enabled: bool = True
+    # Top-left corner of the radar, as fractions of the frame (left_frac of
+    # width, top_frac of height). Measured: CS2's default radar starts at
+    # pixel (5, 5) in a 1920x1080 capture, not (0, 0.02*1080=22) like the
+    # first guess - that earlier offset put the search box's top edge below
+    # the radar's real top edge, clipping it.
+    left_frac: float = 5 / 1920
+    top_frac: float = 5 / 1080
+    # The radar is square on screen - a single size_frac (of the frame's
+    # HEIGHT, so it stays square in pixels regardless of the capture's
+    # aspect ratio) sets both width and height, instead of independent
+    # width/height fractions that drifted apart from the actual (non-16:9)
+    # per-axis pixel scale and drew a rectangle instead of a square.
+    # Measured: the radar is exactly 289x289px in a 1920x1080 capture - the
+    # first guess (0.20 -> 216px) was noticeably smaller than the real
+    # radar, cropping off its outer edge.
+    size_frac: float = 289 / 1080
+    # HSV bounds for the local player's arrow - deliberately HUE-INDEPENDENT
+    # (H spans the full 0-179 range). CS2 lets you customize HUD/player
+    # colour in settings, and the marker's exact hue isn't guaranteed to
+    # stay the same forever - hardcoding one hue (an earlier version of this
+    # used cyan, H~95) would silently break the moment that colour changes.
+    # What DOES reliably hold, verified against a real screenshot: the
+    # marker is far more SATURATED and BRIGHT than the muted, low-contrast
+    # radar terrain underneath it (the whole point of a UI marker is to
+    # stand out) - S>200 & V>150 isolated exactly one blob (the player,
+    # ~58px) with zero false positives from the terrain, the radar's own
+    # border, the green bombsite outlines, or the yellow site letters (all
+    # of those topped out under S=185). If this ever misfires (e.g. a very
+    # washed-out custom HUD colour), tighten S/V a bit further via the
+    # preview overlay rather than reintroducing a hue lock.
+    player_hsv_low: Tuple[int, int, int] = (0, 200, 150)
+    player_hsv_high: Tuple[int, int, int] = (179, 255, 255)
+    min_area: float = 4.0
+
+
+@dataclass
+class GSIConfig:
+    """Valve Game State Integration listener (gsi/server.py).
+
+    When enabled, cs2bot runs a tiny local HTTP server that CS2 POSTs the
+    live game state to (active weapon + exact ammo), so the recoil pattern
+    is picked automatically and auto-reload knows the real ammo count - no
+    computer vision, fully offline. Requires installing
+    gsi/gamestate_integration_cs2bot.cfg into CS2's cfg folder (see that
+    file's header). port must match the "uri" in that cfg.
+    """
+    enabled: bool = True
+    host: str = "127.0.0.1"
+    port: int = 3200
+    token: str = ""  # optional shared secret; must match the cfg's auth.token
 
 
 @dataclass
@@ -343,6 +447,8 @@ class AppConfig:
     aim: AimConfig = field(default_factory=AimConfig)
     preview: PreviewConfig = field(default_factory=PreviewConfig)
     hotkeys: HotkeyConfig = field(default_factory=HotkeyConfig)
+    gsi: GSIConfig = field(default_factory=GSIConfig)
+    minimap: MinimapConfig = field(default_factory=MinimapConfig)
 
     # Performance
     exit_on_error: bool = True

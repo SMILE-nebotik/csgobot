@@ -67,13 +67,6 @@ class TargetSelector:
     HEAD_CLASSES = {"ch", "th"}  # CT head, T head
     HEAD_CLASS_IDS = {1, 3}
 
-    # How close (pixels) a detection must be to last frame's target to be
-    # considered "the same engagement". Must be large enough to span from
-    # a body's bbox center up to that same enemy's head, so that once
-    # we're locked onto a body we can still upgrade to the head - the head
-    # and body are separate detections at different heights.
-    STICKY_RADIUS = 130.0
-
     def __init__(self, aim_config: AimConfig, screen: CaptureRegion):
         """
         Initialize target selector.
@@ -86,7 +79,24 @@ class TargetSelector:
         self.screen = screen
         self._center_x = screen.width / 2
         self._center_y = screen.height / 2
+
+        # Sticky lock state. `_last_target_center` is the enemy we're
+        # currently committed to; `_lock_lost_frames` counts consecutive
+        # frames we failed to re-match it (detection dropout / it moved /
+        # died). We only give up the lock after lock_grace_frames misses -
+        # that's what stops the aim from flip-flopping between several
+        # on-screen enemies every time the current one blinks out for a
+        # frame. See select_best_target.
         self._last_target_center: Optional[Tuple[float, float]] = None
+        self._lock_lost_frames: int = 0
+
+    def reset_lock(self) -> None:
+        """Forget the current target lock (call when the aim key is released
+        or the engagement is deliberately abandoned). Next select_best_target
+        starts a fresh acquisition instead of trying to re-find the old
+        enemy."""
+        self._last_target_center = None
+        self._lock_lost_frames = 0
 
     def _is_enemy(self, class_name: str) -> bool:
         """Check if a class is an enemy based on current team."""
@@ -202,37 +212,66 @@ class TargetSelector:
         enemies = self.filter_enemies(detections)
 
         if not enemies:
+            # No enemy boxes at all this frame. Don't drop the lock instantly
+            # (a single-frame detection dropout shouldn't count as "target
+            # gone") - just tick the miss counter and hold until grace runs
+            # out, so the same enemy is re-locked when it reappears.
+            self._register_lock_miss()
             return None
 
-        # Apply distance filter
-        if max_distance is not None:
-            enemies = [t for t in enemies if t.distance <= max_distance]
-
-        if not enemies:
-            return None
-
-        # Sticky targeting: keep engaging the same enemy across frames to
-        # avoid flip-flopping between people. But among the detections
-        # belonging to that engagement (its body AND its head are separate
-        # boxes), still switch between them as prefer_head dictates - the
-        # old logic locked onto whichever box it grabbed first and never
-        # switched.
+        # Sticky lock: while we're committed to an enemy, stay on it. Match
+        # this frame's detections against the locked center within
+        # relock_radius (wide enough to also span that same enemy's separate
+        # body<->head boxes, so prefer_head can still switch between them).
         if self._last_target_center is not None:
             last_x, last_y = self._last_target_center
             near = [
                 t for t in enemies
-                if hypot(t.center[0] - last_x, t.center[1] - last_y) < self.STICKY_RADIUS
+                if hypot(t.center[0] - last_x, t.center[1] - last_y)
+                < self.config.relock_radius
             ]
+            # The locked enemy having walked out past max_distance counts as
+            # losing it, same as a dropout - drop those matches so the lock
+            # is released rather than dragging the aim to the far edge.
+            if max_distance is not None:
+                near = [t for t in near if t.distance <= max_distance]
+
             if near:
                 chosen = self._pick_preferring_head(near, prefer_head)
                 self._last_target_center = chosen.center
+                self._lock_lost_frames = 0
                 return chosen
 
-        # Fresh acquisition: prefer the nearest head outright if we're
-        # prioritizing heads and any head is in range, else nearest enemy.
-        chosen = self._pick_preferring_head(enemies, prefer_head)
+            # Locked enemy not matched this frame. Hold the lock (aim at
+            # nothing else) until we've missed it lock_grace_frames times in
+            # a row - only THEN release and let a fresh target be acquired.
+            # This is the whole fix for "jumps between bots until one dies":
+            # a closer enemy appearing does NOT steal an active lock.
+            self._lock_lost_frames += 1
+            if self._lock_lost_frames <= self.config.lock_grace_frames:
+                return None
+            self.reset_lock()
+
+        # Fresh acquisition (no lock, or the old one was just released):
+        # nearest in-range enemy, preferring the head when head-priority is on.
+        candidates = enemies
+        if max_distance is not None:
+            candidates = [t for t in enemies if t.distance <= max_distance]
+        if not candidates:
+            return None
+
+        chosen = self._pick_preferring_head(candidates, prefer_head)
         self._last_target_center = chosen.center
+        self._lock_lost_frames = 0
         return chosen
+
+    def _register_lock_miss(self) -> None:
+        """Count a frame in which the locked enemy wasn't seen, releasing the
+        lock once lock_grace_frames consecutive misses accumulate."""
+        if self._last_target_center is not None:
+            self._lock_lost_frames += 1
+            if self._lock_lost_frames > self.config.lock_grace_frames:
+                self.reset_lock()
 
     def _pick_preferring_head(self, candidates: List[Target], prefer_head: bool = True) -> Target:
         """Pick the nearest head among candidates if head-priority is on

@@ -25,6 +25,7 @@ from config import (
 
 from grabbers import get_grabber
 from controls.mouse import get_mouse_controls
+from controls.keyboard import get_keyboard_controls, list_keyboard_controls
 from utils.fps import FPSCounter
 from utils.window import get_window_rect_safe
 from utils.shared_frame import (
@@ -37,6 +38,8 @@ from utils.shared_frame import (
 from detectors import YOLOv8Detector
 from aiming import FOVMouseMovement, TargetSelector, RecoilManager
 from aiming.one_euro_filter import OneEuroFilter2D
+from aiming.minimap import MinimapReader
+from gsi import run_gsi_server
 
 # Pixel jump in a target's aim point (frame to frame) large enough that we
 # treat it as a different target rather than the same one moving/jittering -
@@ -90,6 +93,22 @@ class CS2Bot:
             "team": config.aim.current_team.value,
             "weapon": "none",
             "fps": 0.0,
+            # Mirrors self.activated (a bare Event isn't readable from the
+            # preview process) so the preview can show a clear bot-on/off
+            # state instead of leaving it ambiguous.
+            "activated": False,
+            # Populated by the GSI process (gsi/server.py) when CS2 is
+            # configured with the GSI cfg; -1 / False until the first packet.
+            "gsi_alive": False,
+            "ammo_clip": -1,
+            "ammo_reserve": -1,
+            "weapon_reloading": False,
+            # Whether RecoilManager has a loaded spray pattern for the
+            # current weapon (pistols/snipers/shotguns don't) - see
+            # RecoilManager.set_weapon / has_pattern in aiming/recoil.py.
+            "weapon_has_pattern": False,
+            # Player position on the minimap (Phase 6), or None if not found.
+            "minimap_pos": None,
         })
 
         self.processes = []
@@ -117,9 +136,11 @@ class CS2Bot:
         """Toggle bot activation."""
         if self.activated.is_set():
             self.activated.clear()
+            self.shared_state["activated"] = False
             logger.info("Bot DEACTIVATED")
         else:
             self.activated.set()
+            self.shared_state["activated"] = True
             logger.info("Bot ACTIVATED")
 
     def _toggle_team(self) -> None:
@@ -135,9 +156,19 @@ class CS2Bot:
         logger.info(f"Team changed to: {new_team.upper()}")
 
     def _cycle_weapon(self) -> None:
-        """Cycle the active weapon (drives which recoil pattern is applied)."""
+        """Manually cycle the active weapon (drives which recoil pattern is
+        applied). This is a fallback for when GSI is off/unavailable - when
+        GSI is live it sets the weapon automatically and will overwrite a
+        manual pick on its next packet."""
+        if self.shared_state.get("gsi_alive"):
+            logger.info("GSI is live and setting the weapon automatically; "
+                        "manual cycle will be overridden on the next GSI packet.")
         current = self.shared_state.get("weapon", "none")
-        new_weapon = WEAPON_CYCLE[(WEAPON_CYCLE.index(current) + 1) % len(WEAPON_CYCLE)]
+        try:
+            idx = WEAPON_CYCLE.index(current)
+        except ValueError:
+            idx = 0  # GSI may report a weapon that isn't in the manual cycle
+        new_weapon = WEAPON_CYCLE[(idx + 1) % len(WEAPON_CYCLE)]
         self.shared_state["weapon"] = new_weapon
         logger.info(f"Weapon changed to: {new_weapon.upper()}")
 
@@ -181,6 +212,15 @@ class CS2Bot:
             ),
         ]
 
+        if self.config.gsi.enabled:
+            self.processes.append(
+                multiprocessing.Process(
+                    target=run_gsi_server,
+                    args=(self.shared_state, self.stop_event, self.config),
+                    name="GSIProcess",
+                )
+            )
+
         if self.config.preview.enabled:
             self.processes.append(
                 multiprocessing.Process(
@@ -206,6 +246,16 @@ class CS2Bot:
                 # Check if any process died
                 for p in self.processes:
                     if not p.is_alive():
+                        # GSI is optional (e.g. its port was busy, or the cfg
+                        # isn't installed) - its exit must not take the whole
+                        # bot down. Drop it and keep aiming without GSI.
+                        if p.name == "GSIProcess":
+                            logger.warning(
+                                "GSIProcess exited (GSI disabled for this run - "
+                                "weapon/ammo will fall back to manual ctrl+g)"
+                            )
+                            self.processes.remove(p)
+                            break
                         logger.error(f"{p.name} died unexpectedly")
                         self.stop_event.set()
                         break
@@ -342,6 +392,19 @@ def detection_process(
     )
     last_aim_point = None
 
+    # Minimap reader (Phase 6 - locates the player blip on the radar; no
+    # movement yet). Reads from the same captured frame the detector uses.
+    minimap_reader = None
+    if config.minimap.enabled:
+        minimap_reader = MinimapReader(
+            left_frac=config.minimap.left_frac,
+            top_frac=config.minimap.top_frac,
+            size_frac=config.minimap.size_frac,
+            hsv_low=config.minimap.player_hsv_low,
+            hsv_high=config.minimap.player_hsv_high,
+            min_area=config.minimap.min_area,
+        )
+
     # Constant translation from capture_region-local coordinates to
     # game_window_region-local coordinates. Computed from the actual
     # top-left corners (both are absolute screen coords) so it stays exact
@@ -400,6 +463,20 @@ def detection_process(
         stop_event.set()
         return
 
+    # Keyboard control for auto-reload (and, later, movement). Optional: if
+    # it can't init (no X display / missing Xlib), auto-reload just stays off
+    # instead of taking the bot down.
+    keyboard_ctl = None
+    if "xtest" in list_keyboard_controls():
+        try:
+            keyboard_ctl = get_keyboard_controls("xtest")
+            logger.info("Using keyboard backend: xtest")
+        except Exception as e:
+            logger.warning(f"Keyboard control unavailable (auto-reload off): {e}")
+    else:
+        logger.warning("No keyboard backend available (auto-reload off)")
+    last_reload_time = 0.0
+
     frame_buf = SharedFrameBuffer(frame_handle)
     fps = FPSCounter()
     is_shooting = False  # Track if mouse button is currently pressed
@@ -427,18 +504,34 @@ def detection_process(
 
         # Update active weapon from shared state (drives which recoil
         # pattern applies - "none" just means recoil compensation is
-        # skipped below, regardless of what pattern was last loaded).
+        # skipped below, regardless of what pattern was last loaded). GSI
+        # now reports EVERY CS2 weapon by name (gsi/weapon_map.py), not just
+        # the ones with a spray pattern - set_weapon() always updates
+        # RecoilManager's active weapon (even to one with no pattern) so a
+        # pistol/sniper/shotgun can't keep applying the PREVIOUS weapon's
+        # pattern (see aiming/recoil.py::RecoilManager.set_weapon). Its
+        # return value tells us whether a pattern actually exists, which we
+        # surface in shared_state for the preview to show honestly instead
+        # of implying compensation is active when there's nothing loaded.
         new_weapon = shared_state.get("weapon", "none")
         if new_weapon != current_weapon:
             if new_weapon != "none":
-                recoil_manager.set_weapon(new_weapon)
+                has_pattern = recoil_manager.set_weapon(new_weapon)
+                shared_state["weapon_has_pattern"] = has_pattern
+            else:
+                shared_state["weapon_has_pattern"] = False
             current_weapon = new_weapon
 
         # Run detection
         detections = detector.detect(img, verbose=False)
 
-        # Process if activated
-        if activated.is_set() and detections:
+        # Process if activated. Note we call the selector even when
+        # `detections` is empty: a momentary zero-detection frame must go
+        # through the sticky-lock grace logic (which holds the lock for a
+        # few frames) rather than being treated as an instant target loss -
+        # otherwise the grace period would be defeated by full-frame
+        # dropouts before it ever helped.
+        if activated.is_set():
             # select best target
             target = target_selector.select_best_target(
                 detections,
@@ -462,8 +555,8 @@ def detection_process(
             if target is not None:
                 logger.debug(f"Target acquired: is_head={target.is_head}, confidence={target.confidence:.2f}, pos=({target.aim_x:.1f}, {target.aim_y:.1f})")
         else:
-            # Clear sticky targeting state if we release the aim key
-            target_selector._last_target_center = None
+            # Aim key released - abandon the engagement entirely.
+            target_selector.reset_lock()
             target = None
             last_aim_point = None
             position_filter.reset()
@@ -633,6 +726,43 @@ def detection_process(
             elif not is_shooting and was_shooting:
                 recoil_manager.stop_firing()
 
+        # Auto-reload: when the bot is on, GSI reports the real ammo, the clip
+        # is low, there's spare ammo, we're not already reloading or firing,
+        # and no enemy is on screen (so we only reload during a lull) - tap R.
+        # Cooldown + GSI's own reloading state stop it from re-pressing during
+        # the reload animation.
+        if (
+            config.aim.auto_reload.enabled
+            and keyboard_ctl is not None
+            and activated.is_set()
+            and shared_state.get("gsi_alive")
+            and not is_shooting
+        ):
+            ammo_clip = shared_state.get("ammo_clip", -1)
+            ammo_reserve = shared_state.get("ammo_reserve", -1)
+            reloading = shared_state.get("weapon_reloading", False)
+            now = time.perf_counter()
+            no_enemies = not target_selector.filter_enemies(detections)
+            if (
+                ammo_clip is not None and ammo_clip >= 0
+                and ammo_clip < config.aim.auto_reload.min_ammo
+                and ammo_reserve > 0
+                and not reloading
+                and no_enemies
+                and now - last_reload_time >= config.aim.auto_reload.cooldown_s
+            ):
+                keyboard_ctl.tap(config.aim.auto_reload.key)
+                last_reload_time = now
+                logger.info(
+                    f"Auto-reload (clip {ammo_clip} < {config.aim.auto_reload.min_ammo}, "
+                    f"reserve {ammo_reserve}, no enemies)"
+                )
+
+        # Minimap: locate the player blip on the radar (position only; the
+        # preview overlays the search box + point so it can be calibrated).
+        if minimap_reader is not None:
+            shared_state["minimap_pos"] = minimap_reader.read(img)
+
         # Update FPS
         current_fps = fps()
         shared_state["fps"] = current_fps
@@ -691,22 +821,72 @@ def preview_process(
                 font, 1.0, color, 2, cv2.LINE_AA,
             )
 
-        # Draw weapon/recoil-compensation status - the compensation is a
-        # no-op until BOTH config.aim.recoil.enabled is set AND a weapon is
-        # picked via the cycle_weapon hotkey (default "none"), which is easy
-        # to forget mid-game; show it so it's obvious whether it's live.
+        # Draw weapon/recoil-compensation status. GSI keeps reporting the
+        # weapon regardless of activation, but showing it as if "live" while
+        # the bot is off (CAPS LOCK) was confusing - nothing is actually
+        # engaging then. So the whole panel now leads with an explicit
+        # bot-active indicator, and only spells out weapon/recoil detail once
+        # activated - replacing the old ambiguous "(recoil ON/OFF)" tag with
+        # full, unambiguous phrases instead of bare ON/OFF.
         if config.preview.show_weapon:
-            weapon = shared_state.get("weapon", "none").upper()
-            if config.aim.recoil.enabled and weapon != "NONE":
-                weapon_text, color = f"Weapon: {weapon} (recoil ON)", (0, 255, 0)
-            elif weapon != "NONE":
-                weapon_text, color = f"Weapon: {weapon} (recoil config OFF)", (0, 165, 255)
+            is_active = bool(shared_state.get("activated", False))
+
+            if not is_active:
+                cv2.putText(
+                    img, "BOT: OFF (CAPS LOCK to activate)", (20, 130),
+                    font, 1.0, (128, 128, 128), 2, cv2.LINE_AA,
+                )
             else:
-                weapon_text, color = "Weapon: none (recoil OFF)", (128, 128, 128)
-            cv2.putText(
-                img, weapon_text, (20, 130),
-                font, 1.0, color, 2, cv2.LINE_AA,
-            )
+                weapon = shared_state.get("weapon", "none").upper()
+                has_pattern = shared_state.get("weapon_has_pattern", False)
+                if weapon == "NONE":
+                    recoil_status, color = "no weapon detected", (128, 128, 128)
+                elif not has_pattern:
+                    # GSI now names every weapon (pistols/snipers/shotguns
+                    # included), most of which never had a spray pattern to
+                    # begin with - say so plainly instead of implying
+                    # something's broken or that compensation is silently on.
+                    recoil_status, color = "no recoil pattern for this weapon", (128, 128, 128)
+                elif config.aim.recoil.enabled:
+                    recoil_status, color = "compensation ACTIVE", (0, 255, 0)
+                else:
+                    recoil_status, color = "compensation DISABLED in config", (0, 165, 255)
+
+                # Append the live ammo count when GSI is feeding it.
+                ammo_str = ""
+                if shared_state.get("gsi_alive"):
+                    clip = shared_state.get("ammo_clip", -1)
+                    reserve = shared_state.get("ammo_reserve", -1)
+                    if clip is not None and clip >= 0:
+                        ammo_str = f" | Ammo: {clip}/{reserve}"
+
+                cv2.putText(
+                    img, f"BOT: ON | Weapon: {weapon}{ammo_str} - {recoil_status}",
+                    (20, 130), font, 1.0, color, 2, cv2.LINE_AA,
+                )
+
+                # Reload indicator while GSI reports the weapon reloading.
+                if shared_state.get("weapon_reloading"):
+                    cv2.putText(
+                        img, "RELOAD", (20, 170),
+                        font, 1.0, (0, 215, 255), 2, cv2.LINE_AA,
+                    )
+
+        # Minimap calibration overlay: the search box (tune rect_frac) and
+        # the detected player blip (tune the HSV range until the marker sits
+        # on the player arrow and nothing else).
+        if config.minimap.enabled:
+            h, w = img.shape[:2]
+            size_px = int(config.minimap.size_frac * h)
+            x0 = int(config.minimap.left_frac * w)
+            y0 = int(config.minimap.top_frac * h)
+            cv2.rectangle(img, (x0, y0), (x0 + size_px, y0 + size_px), (255, 255, 0), 1)
+            pos = shared_state.get("minimap_pos")
+            if pos:
+                px, py = int(pos[0] * w), int(pos[1] * h)
+                cv2.circle(img, (px, py), 5, (0, 0, 255), 2)
+                cv2.putText(img, "player", (px + 8, py + 4),
+                            font, 0.6, (0, 0, 255), 1, cv2.LINE_AA)
 
         # Convert color if needed
         if config.preview.convert_rgb_to_bgr:

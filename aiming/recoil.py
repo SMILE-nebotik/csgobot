@@ -9,10 +9,16 @@ Spray patterns are loaded from CSV files with format:
 """
 
 import csv
+import json
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Tuple, Optional
+
+# Per-weapon compensation multipliers, written by tools/calibrate_recoil.py.
+# Lives next to the pattern CSVs so a calibrated multiplier travels with the
+# patterns it was measured against.
+MULTIPLIERS_FILENAME = "multipliers.json"
 
 
 @dataclass
@@ -165,7 +171,25 @@ class RecoilManager:
         self.patterns_dir = Path(patterns_dir)
         self.compensators: dict = {}
         self.active_weapon: Optional[str] = None
-        self.multiplier: float = 1.0
+        self.multiplier: float = 1.0  # global default when no per-weapon value
+        # Per-weapon overrides from multipliers.json (tools/calibrate_recoil.py).
+        self.weapon_multipliers: dict = self._load_weapon_multipliers()
+
+    def _load_weapon_multipliers(self) -> dict:
+        """Read patterns/multipliers.json if present ({weapon: multiplier})."""
+        path = self.patterns_dir / MULTIPLIERS_FILENAME
+        if not path.exists():
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return {str(k): float(v) for k, v in data.items()}
+        except Exception:
+            return {}
+
+    def _multiplier_for(self, weapon_name: str) -> float:
+        """The calibrated per-weapon multiplier if one exists, else global."""
+        return self.weapon_multipliers.get(weapon_name, self.multiplier)
 
     def load_pattern(self, weapon_name: str, csv_filename: str) -> None:
         """
@@ -179,27 +203,40 @@ class RecoilManager:
         if csv_path.exists():
             self.compensators[weapon_name] = RecoilCompensator.from_csv(
                 str(csv_path),
-                self.multiplier,
+                self._multiplier_for(weapon_name),
             )
 
     def set_weapon(self, weapon_name: str) -> bool:
         """
-        Set the active weapon.
+        Set the active weapon - ALWAYS, whether or not it has a loaded
+        pattern (a pistol/sniper/shotgun with no CSV is a perfectly valid
+        "active weapon", just one with nothing to compensate).
+
+        This matters: the old version only updated active_weapon when the
+        new weapon HAD a compensator, silently leaving the PREVIOUS weapon
+        active otherwise - so switching from e.g. AK-47 to a Glock kept
+        applying the AK-47's recoil pattern to a pistol, since
+        get_compensation() just checks self.active_weapon regardless of
+        what the player is actually holding now. Unconditionally updating
+        active_weapon means get_compensation() correctly returns (0, 0) for
+        a weapon with no pattern, instead of one that's stale.
 
         Args:
             weapon_name: Name of the weapon to activate
 
         Returns:
-            True if weapon exists and was activated
+            True if this weapon has a loaded pattern (has_pattern), False if
+            it's now active but there's nothing to compensate.
         """
-        if weapon_name in self.compensators:
-            # Stop any active spray
-            if self.active_weapon and self.active_weapon in self.compensators:
-                self.compensators[self.active_weapon].stop_firing()
+        if self.active_weapon and self.active_weapon in self.compensators:
+            self.compensators[self.active_weapon].stop_firing()
 
-            self.active_weapon = weapon_name
-            return True
-        return False
+        self.active_weapon = weapon_name
+        return self.has_pattern(weapon_name)
+
+    def has_pattern(self, weapon_name: str) -> bool:
+        """Whether a recoil pattern is loaded for this weapon name."""
+        return weapon_name in self.compensators
 
     def start_firing(self) -> None:
         """Start tracking recoil for active weapon."""
@@ -218,10 +255,20 @@ class RecoilManager:
         return (0.0, 0.0)
 
     def set_multiplier(self, multiplier: float) -> None:
-        """Set the compensation multiplier for all weapons."""
+        """Set the GLOBAL default multiplier. Weapons with a calibrated
+        per-weapon override (multipliers.json) keep their own value."""
         self.multiplier = multiplier
-        for comp in self.compensators.values():
-            comp.multiplier = multiplier
+        for name, comp in self.compensators.items():
+            if name not in self.weapon_multipliers:
+                comp.multiplier = multiplier
+
+    def set_weapon_multiplier(self, weapon_name: str, multiplier: float) -> None:
+        """Set (or override) one weapon's multiplier in memory and apply it to
+        its loaded compensator. Used by tools/calibrate_recoil.py during a
+        calibration sweep; persistence is the tool writing multipliers.json."""
+        self.weapon_multipliers[weapon_name] = multiplier
+        if weapon_name in self.compensators:
+            self.compensators[weapon_name].multiplier = multiplier
 
 
 # Default AK-47 pattern (from recoil.csv)
