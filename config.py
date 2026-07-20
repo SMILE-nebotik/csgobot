@@ -56,14 +56,15 @@ class FOVConfig:
     horizontal: float = 106.26
     vertical: float = 73.74
 
-    # x360 = mouse units for a full 360 deg turn = 360 / (0.022 * sensitivity).
-    # Current value is for in-game sensitivity 1.0 (360 / (0.022*1.0) =
-    # 16364). If you change your sensitivity, recompute this (or run
-    # tools/calibrate_x360.py --sensitivity <value>) - getting this wrong
-    # is the single biggest cause of aim falling short of (or overshooting
-    # past) targets.
+    # x360 = mouse units for a full 360 deg turn - the ONLY sensitivity value
+    # that actually matters (nothing else reads a "sensitivity" field, so
+    # there isn't one here anymore - don't re-add one, it'd just be another
+    # lie waiting to happen). LIVE-CALIBRATED (2026-07-20, tools/
+    # calibrate_x360.py --live) for in-game sensitivity 0.4 - ONE global
+    # value, not per-account. The whole "tremors on my alt account" saga
+    # was that account running sensitivity 1.0 instead. Keep every account
+    # you run the bot on at sensitivity 0.4, or re-calibrate per account.
     x360: int = 16370
-    sensitivity: float = 1.0
 
     # Empirical correction for the angle->mouse-units conversion (see
     # tools/calibrate_sensitivity_curve.py). None for now - the polynomial
@@ -260,12 +261,14 @@ class AimConfig:
     # but flings on any sensitivity error or mouse acceleration; higher =
     # approach over several frames, each moving 1/smoothing_factor of the
     # remaining distance - still a fast geometric convergence, not a slow
-    # crawl, just gentler). REVERTED AGAIN to 1.5 (2026-07-20): lowering this
-    # (tried 1.2, then 1.3) reliably causes overshoot/flying past the target -
-    # this knob is just too sensitive to x360/mouse-backend precision on this
-    # setup. Don't lower it again; if acquisition needs to feel snappier, look
-    # elsewhere (e.g. shoot_start_distance, already loosened separately).
-    smoothing_factor: float = 1.5
+    # crawl, just gentler). RETRY at 1.2 (2026-07-20): earlier attempts at
+    # 1.2/1.3 were reverted for "overshoot", but x360 turned out to be
+    # miscalibrated for whatever account was being tested on at the time
+    # (see FOVConfig.x360 - fixed same day). Worth a genuine retest now that
+    # x360 is actually correct - the earlier overshoot may have been the
+    # hardware mismatch, not this value. If it overshoots AGAIN now, back to
+    # 1.5 and this really is the ceiling on this setup.
+    smoothing_factor: float = 1.2
 
     # Smoothing to use instead of smoothing_factor while actively firing.
     # RAISED 1.1->2.0 (2026-07-20): SHOT-DBG logs showed it - 1.1 means each
