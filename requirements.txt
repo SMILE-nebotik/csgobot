@@ -20,3 +20,6 @@ pynput>=1.7.0
 
 # Configuration
 # tomli>=2.0.0  # Only needed if using TOML config files
+
+# GUI launcher (gui.py)
+pyside6>=6.11.0

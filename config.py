@@ -1,6 +1,12 @@
+import json
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Dict, Any, Optional, Tuple, List
+
+# Optional overrides written by gui.py (model/mission/map/preview) - not in
+# git, missing/broken file just means no overrides.
+GUI_CONFIG_PATH = Path(__file__).resolve().parent / "gui_config.json"
 
 
 class Team(Enum):
@@ -56,7 +62,7 @@ class FOVConfig:
     # tools/calibrate_x360.py --sensitivity <value>) - getting this wrong
     # is the single biggest cause of aim falling short of (or overshooting
     # past) targets.
-    x360: int = 16364
+    x360: int = 16370
     sensitivity: float = 1.0
 
     # Empirical correction for the angle->mouse-units conversion (see
@@ -110,9 +116,11 @@ class DetectorConfig:
     # bot losing gunfights to CS2 bots ("тупить") - a more accurate detector
     # is the most direct, lowest-risk lever for that (doesn't touch any of
     # the aim smoothing/timing math). Exported via tools/export_tensorrt.py.
-    # If it still loses fights after this, the next things to check are
-    # confidence_threshold/head_confidence below, NOT this file's model -
-    # change one at a time.
+    # Tremor investigation (2026-07-20) briefly swapped this to yolo11n/
+    # yolov8s to isolate model vs. pipeline - real cause found instead
+    # (aiming/target_selector.py, lock-miss returned None instead of
+    # holding the target - see TASKS.md), model was never the issue. Back
+    # to the best-performing one.
     weights_path: str = "./yolov8/cs2_yolo26n_640.engine"
     confidence_threshold: float = 0.7
     iou_threshold: float = 0.2
@@ -225,6 +233,12 @@ class AimConfig:
     # 2.0 is a rough starting point - tune by observing logged angular
     # height at ranges where a headshot starts feeling unreliable.
     head_min_angular_size: float = 2.0
+    # Hysteresis band on the check above (2026-07-20: fixes a real tremor bug
+    # - head_angle jitters frame-to-frame near the threshold, flip-flopping
+    # the aim point between head and body box every frame with no margin).
+    # Once forced to body, head_angle must clear min+this before switching
+    # back. See TargetSelector.resolve_head_size.
+    head_size_hysteresis_deg: float = 0.4
 
     # Max pixel distance (from crosshair, in the captured region) to a
     # target the bot will actively engage. This is the main guard against
@@ -246,26 +260,25 @@ class AimConfig:
     # but flings on any sensitivity error or mouse acceleration; higher =
     # approach over several frames, each moving 1/smoothing_factor of the
     # remaining distance - still a fast geometric convergence, not a slow
-    # crawl, just gentler). 4.0 was too slow in practice - it also delays
-    # auto-shoot, since the aim has to close to within shoot_start_distance
-    # before firing even starts. History (2026-07-20): lowered to 1.2 earlier
-    # this day alongside filter_beta AND prediction_lead_ms - that 3-way
-    # combo overshot/flew past the target, reverted all three to be safe.
-    # User then confirmed tracking itself is fine ("підводиться нормально")
-    # but wants the aim-then-fire moment snappier - so THIS TIME only this
-    # ONE knob moves (filter_beta/prediction_lead_ms stay at their safe
-    # 0.5/0.0), a smaller step than before (1.3, not 1.2). If it overshoots
-    # again, THIS is the only new variable, so it's unambiguous. If it's
-    # still not enough, raise toward 1.0; if it overshoots, back to 1.5.
-    smoothing_factor: float = 1.3
+    # crawl, just gentler). REVERTED AGAIN to 1.5 (2026-07-20): lowering this
+    # (tried 1.2, then 1.3) reliably causes overshoot/flying past the target -
+    # this knob is just too sensitive to x360/mouse-backend precision on this
+    # setup. Don't lower it again; if acquisition needs to feel snappier, look
+    # elsewhere (e.g. shoot_start_distance, already loosened separately).
+    smoothing_factor: float = 1.5
 
     # Smoothing to use instead of smoothing_factor while actively firing.
-    # A locked, actively-shot target needs to correct FAST to keep up with
-    # weapon recoil kicking the view every shot - the gentler
-    # smoothing_factor that avoids overshoot on a fresh, possibly-large
-    # acquisition move is exactly what makes the aim lag behind (and drift
-    # up/off) during a sustained spray. None = always use smoothing_factor.
-    shooting_smoothing_factor: Optional[float] = 1.1
+    # RAISED 1.1->2.0 (2026-07-20): SHOT-DBG logs showed it - 1.1 means each
+    # frame moves ~91% of the remaining distance, so any big raw jump
+    # (target genuinely moved, or a >TARGET_SWITCH_RESET_DISTANCE switch
+    # reset) produced single-frame moves of hundreds of mouse units
+    # (move=(-480,-77) for one logged frame), which almost always overshoots
+    # shoot_release_distance in that same frame - "Started/Stopped shooting
+    # (target too far)" cycling on nearly every burst. 2.0 (~50%/frame) still
+    # reacts fast to real recoil kicks but doesn't try to close a big jump in
+    # one frame. If it now lags behind during a spray, raise back toward 1.3;
+    # if the overshoot cycling returns, raise further (not lower).
+    shooting_smoothing_factor: Optional[float] = 2.0
 
     # One Euro Filter on target position (applied before angle/mouse
     # conversion) to remove detection-noise jitter without adding lag on
@@ -301,19 +314,18 @@ class AimConfig:
     # filter_beta) so a regression stays isolable.
     prediction_lead_ms: float = 0.0
 
-    # Lead used instead of prediction_lead_ms while actively firing. Even
-    # with shooting_smoothing_factor near 1.0 (max reactivity), there's
-    # still ~1 frame of capture+inference latency the tracking is always
-    # chasing - during a sustained spray that shows up as consistently
-    # landing a bit high/behind where recoil just kicked the view, since
-    # smoothing alone can't correct for delay it hasn't measured yet. A
-    # small lead here uses the filter's own velocity estimate (which
-    # during a spray mostly reflects the recoil kick itself) to aim
-    # slightly ahead of it. Safe to enable here specifically (unlike
-    # prediction_lead_ms during acquisition) because the target-switch
-    # guard already skips it right after a fresh lock. None = use
-    # prediction_lead_ms (0, i.e. off) while shooting too.
-    shooting_prediction_lead_ms: Optional[float] = 15.0
+    # DISABLED (2026-07-20): was 15.0. This lead used the position filter's
+    # velocity estimate to aim ahead during a spray - but that velocity is
+    # dominated by the CAMERA's own recoil kick (a stationary enemy's screen
+    # position jumps every shot purely from the view rotating, not real
+    # target motion), which recoil_manager.get_compensation() ALREADY
+    # corrects for using the actual weapon pattern. Having both active meant
+    # double-correcting the same kick - user reported aim reliably flying
+    # off-target (35-70px, "target too far") within a few shots of every
+    # burst. Recoil compensation alone is the right tool for this; this
+    # naive velocity-based lead was fighting it. None = use
+    # prediction_lead_ms (0, off) while shooting too.
+    shooting_prediction_lead_ms: Optional[float] = None
 
     max_prediction_px: float = 25.0
 
@@ -361,16 +373,13 @@ class AimConfig:
     # shoot_start_distance of the target, and keep firing until it drifts
     # past shoot_release_distance. The gap stops the rapid start/stop
     # flicker you get from a single threshold when the aim wobbles right
-    # around it on a moving target. Raised 15->20 / 35->40 (2026-07-20, user:
-    # tracking is fine but "навестися і вистрілити" - the moment BEFORE the
-    # first shot - feels sluggish): this is the gate itself, separate from
-    # smoothing_factor (which governs how fast the crosshair MOVES) - firing
-    # now doesn't need to converge quite as tightly first, so the first shot
-    # comes sooner without changing the actual tracking speed/math at all.
-    # Any body/head hitbox easily absorbs 20px at normal engagement range;
-    # tighten back toward 15/35 if it starts firing visibly off-target.
-    shoot_start_distance: float = 20.0
-    shoot_release_distance: float = 40.0
+    # around it on a moving target. REVERTED to 15/35 (2026-07-20): raised to
+    # 20/40 to make the first shot come sooner, but that meant it started
+    # firing (and recoil-compensating) well before the crosshair looked
+    # actually on target - "навіть коли наводить калашматить". Back to the
+    # tighter gate; don't loosen this again.
+    shoot_start_distance: float = 15.0
+    shoot_release_distance: float = 35.0
 
     # Recoil compensation
     recoil: RecoilConfig = field(default_factory=RecoilConfig)
@@ -442,8 +451,8 @@ class HotkeyConfig:
     record_waypoint: str = "]"  # log current radar position (graph calibration, Phase D)
     learn_map: str = "ctrl+p"   # save the current radar as this map's signature
                                 # (learned-mode auto-recognition)
-    record_click: str = "ctrl+k"  # record current mouse pos as a launch-flow
-                                  # click point (-> launch_clicks_file)
+    record_click: str = "ctrl+k"   # record the next launch-flow click point
+    reset_clicks: str = "ctrl+shift+k"  # clear recorded launch clicks, start over
     change_team: str = "ctrl+t"
     cycle_weapon: str = "ctrl+g"
     exit: str = "ctrl+q"
@@ -577,10 +586,8 @@ class MovementConfig:
     launch_method: str = "click"
     # Click flow (launch_method="click"): ordered (x_frac, y_frac) SCREEN
     # positions to left-click through - Play ▶ Practice ▶ mode ▶ map ▶ GO.
-    # Defaults MEASURED from a real 2560x1600 CS2 menu (Play ▸ Practice ▸
-    # Deathmatch ▸ Dust II tile ▸ GO). If your resolution/layout differs, hover
-    # each button in-game and press the record_click hotkey (ctrl+k); recorded
-    # points go to launch_clicks_file, which - if present - OVERRIDES this list.
+    # Fallback defaults (measured from a real 2560x1600 dust2 menu). Per-map
+    # points recorded via ctrl+k win: movement/maps/launch_clicks_<map>.txt.
     launch_clicks: List[Tuple[float, float]] = field(default_factory=lambda: [
         (0.399, 0.038),   # PLAY tab
         (0.362, 0.073),   # PRACTICE sub-tab
@@ -589,7 +596,6 @@ class MovementConfig:
         (0.658, 0.662),   # GO
     ])
     launch_click_delay_s: float = 0.8
-    launch_clicks_file: str = "./movement/maps/launch_clicks.txt"
     # console fallback (launch_method="console")
     console_key: str = "grave"           # CS2 dev-console toggle (the ` key)
     practice_commands: List[str] = field(
@@ -686,6 +692,18 @@ class GSIConfig:
 class AppConfig:
     """Main application configuration."""
     window_title: str = "Counter-Strike 2"
+
+    # Auto-launch CS2 via Steam if the window isn't found at startup
+    # (main.py::_ensure_cs2_running, Linux only). cs2_launch_timeout_s = max
+    # total wait for the window to appear; cs2_launch_poll_s = gap between
+    # checks. Cold-start CS2 easily takes 30-60s+, hence the generous timeout.
+    cs2_launch_timeout_s: float = 90.0
+    cs2_launch_poll_s: float = 5.0
+
+    # If True, aim + movement are ON from the moment the bot starts - no need
+    # to press CAPS LOCK / '\' first. Hotkeys still work on top (can still
+    # toggle off mid-game if needed).
+    auto_activate_all: bool = False
 
     # Grabber settings.
     # Options: "mss" (cross-platform, what we use here), "obs_vc" (OBS
@@ -801,4 +819,23 @@ def create_default_config() -> AppConfig:
             "device_name": config.obs.device_name,
         }
 
+    _apply_gui_overrides(config)
     return config
+
+
+def _apply_gui_overrides(config: AppConfig) -> None:
+    """gui.py's saved selection, if any - missing/broken file = no-op."""
+    try:
+        data = json.loads(GUI_CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if "weights_path" in data:
+        config.detector.weights_path = data["weights_path"]
+    if "mission" in data:
+        config.movement.mission = data["mission"]
+    if "map_name" in data:
+        config.movement.map_name = data["map_name"]
+    if "preview_enabled" in data:
+        config.preview.enabled = bool(data["preview_enabled"])
+    if "auto_activate_all" in data:
+        config.auto_activate_all = bool(data["auto_activate_all"])

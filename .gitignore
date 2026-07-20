@@ -199,3 +199,4 @@ runs/
 movement/maps/*_recorded.txt
 # Learned map signatures (per-user HUD/resolution)
 movement/navdata/radar_sigs/
+gui_config.json

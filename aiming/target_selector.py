@@ -89,6 +89,32 @@ class TargetSelector:
         # frame. See select_best_target.
         self._last_target_center: Optional[Tuple[float, float]] = None
         self._lock_lost_frames: int = 0
+        # The actual Target object from the last successful match - held and
+        # RE-RETURNED (not None) during a grace-period miss, so aim/shoot
+        # continue smoothly through a 1-2 frame detection blip instead of
+        # cutting the trigger and pausing tracking every single miss (see
+        # _register_lock_miss - this was the real cause of the reported
+        # tremor/"калашматить": normal YOLO frame-to-frame detection noise
+        # was toggling is_shooting off/on and resetting recoil comp on
+        # every blip, even though the LOCK itself correctly survived it).
+        self._last_target: Optional[Target] = None
+        # True when the Target select_best_target just returned is a HELD
+        # (stale, from a previous frame) one, not a fresh match this frame.
+        # The caller must NOT feed a held target's position into the mouse/
+        # position-filter pipeline: the filter would read "velocity 0" while
+        # frozen, then a huge spurious "velocity" the instant fresh data
+        # resumes at wherever the enemy actually is by then, overshooting.
+        # Only "still shooting/still locked" should survive a held frame,
+        # not "still moving the mouse toward this exact stale point".
+        self.last_pick_was_held: bool = False
+
+        # Sticky head/body decision (same lifecycle as the lock above). A
+        # target's angular head size naturally jitters frame to frame
+        # (detection box noise) - checking it against head_min_angular_size
+        # with a bare threshold flip-flops the aim point between the head and
+        # body box every time it crosses, which looks like a tremor and never
+        # lets the aim settle. See resolve_head_size().
+        self._head_forced_body: bool = False
 
     def reset_lock(self) -> None:
         """Forget the current target lock (call when the aim key is released
@@ -97,6 +123,23 @@ class TargetSelector:
         enemy."""
         self._last_target_center = None
         self._lock_lost_frames = 0
+        self._last_target = None
+        self.last_pick_was_held = False
+        self._head_forced_body = False
+
+    def resolve_head_size(self, head_angle: float, min_angle: float, margin: float) -> bool:
+        """Hysteretic version of `head_angle < min_angle`: once forced to
+        body because the head read too small, stays forced until head_angle
+        clears min_angle + margin (not just min_angle again) - so per-frame
+        box-size noise near the boundary can't flip the decision every frame.
+        Returns True = too small, aim the body instead."""
+        if self._head_forced_body:
+            if head_angle >= min_angle + margin:
+                self._head_forced_body = False
+        else:
+            if head_angle < min_angle:
+                self._head_forced_body = True
+        return self._head_forced_body
 
     def _is_enemy(self, class_name: str) -> bool:
         """Check if a class is an enemy based on current team."""
@@ -214,10 +257,9 @@ class TargetSelector:
         if not enemies:
             # No enemy boxes at all this frame. Don't drop the lock instantly
             # (a single-frame detection dropout shouldn't count as "target
-            # gone") - just tick the miss counter and hold until grace runs
-            # out, so the same enemy is re-locked when it reappears.
-            self._register_lock_miss()
-            return None
+            # gone") - hold the last known target through the grace window
+            # (see _register_lock_miss).
+            return self._register_lock_miss()
 
         # Sticky lock: while we're committed to an enemy, stay on it. Match
         # this frame's detections against the locked center within
@@ -240,17 +282,14 @@ class TargetSelector:
                 chosen = self._pick_preferring_head(near, prefer_head)
                 self._last_target_center = chosen.center
                 self._lock_lost_frames = 0
+                self._last_target = chosen
+                self.last_pick_was_held = False
                 return chosen
 
-            # Locked enemy not matched this frame. Hold the lock (aim at
-            # nothing else) until we've missed it lock_grace_frames times in
-            # a row - only THEN release and let a fresh target be acquired.
+            # Locked enemy not matched this frame - hold it through grace.
             # This is the whole fix for "jumps between bots until one dies":
             # a closer enemy appearing does NOT steal an active lock.
-            self._lock_lost_frames += 1
-            if self._lock_lost_frames <= self.config.lock_grace_frames:
-                return None
-            self.reset_lock()
+            return self._register_lock_miss()
 
         # Fresh acquisition (no lock, or the old one was just released):
         # nearest in-range enemy, preferring the head when head-priority is on.
@@ -263,15 +302,27 @@ class TargetSelector:
         chosen = self._pick_preferring_head(candidates, prefer_head)
         self._last_target_center = chosen.center
         self._lock_lost_frames = 0
+        self._last_target = chosen
+        self.last_pick_was_held = False
         return chosen
 
-    def _register_lock_miss(self) -> None:
-        """Count a frame in which the locked enemy wasn't seen, releasing the
-        lock once lock_grace_frames consecutive misses accumulate."""
-        if self._last_target_center is not None:
-            self._lock_lost_frames += 1
-            if self._lock_lost_frames > self.config.lock_grace_frames:
-                self.reset_lock()
+    def _register_lock_miss(self) -> Optional[Target]:
+        """A frame where the locked enemy wasn't (re)matched (either no
+        enemy boxes at all, or none within relock_radius). Within grace,
+        RETURN the held target (self._last_target) instead of None, so
+        aim/shoot continue smoothly through a brief detection blip - normal
+        per-frame YOLO noise was previously toggling is_shooting off/on and
+        resetting recoil compensation on every single missed frame, which is
+        what the reported tremor/"калашматить" actually was. Past grace, the
+        lock is released and None is returned (genuinely gone)."""
+        if self._last_target_center is None:
+            return None
+        self._lock_lost_frames += 1
+        if self._lock_lost_frames <= self.config.lock_grace_frames:
+            self.last_pick_was_held = True
+            return self._last_target
+        self.reset_lock()
+        return None
 
     def _pick_preferring_head(self, candidates: List[Target], prefer_head: bool = True) -> Target:
         """Pick the nearest head among candidates if head-priority is on

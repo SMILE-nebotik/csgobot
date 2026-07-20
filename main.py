@@ -7,7 +7,9 @@ Architecture: [Grab Process] --shared memory--> [Detection Process] --queue--> [
 import logging
 import multiprocessing
 import os
+import shutil
 import signal
+import subprocess
 import sys
 import time
 from math import hypot
@@ -161,10 +163,23 @@ class CS2Bot:
             # Auto map detection (movement/map_detector.py).
             "current_map": config.movement.map_name,  # active navdata map
             "detected_map": None,   # last radar match (or None = unknown)
-            "in_match": False,      # player marker visible on radar = in a game
+            # Default True (not False): if auto_map/map_tracker is off, this
+            # never gets updated - defaulting to False would then permanently
+            # block aim/movement below. True = "assume in a match" when
+            # there's no signal, matching MapStateTracker's own philosophy.
+            "in_match": True,
             "learn_map": False,     # hotkey request: save current radar as sig
             "launching": False,     # auto-launch in progress / armed
         })
+
+        # Auto-activate: skip needing CAPS LOCK / '\' at all - both start ON.
+        # Hotkeys still work on top (can still toggle off mid-game).
+        if config.auto_activate_all:
+            self.activated.set()
+            self.movement_activated.set()
+            self.shared_state["activated"] = True
+            self.shared_state["movement_activated"] = True
+            logger.info("Auto-activate: aim + movement ON from start")
 
         # Waypoint-record cursor (record-waypoint hotkey walks node names).
         self._record_nodes = None
@@ -201,6 +216,10 @@ class CS2Bot:
         keyboard.add_hotkey(
             self.config.hotkeys.record_click,
             self._record_click,
+        )
+        keyboard.add_hotkey(
+            self.config.hotkeys.reset_clicks,
+            self._reset_clicks,
         )
         keyboard.add_hotkey(
             self.config.hotkeys.exit,
@@ -322,10 +341,11 @@ class CS2Bot:
                     f"(saving current radar as its signature)")
 
     def _record_click(self) -> None:
-        """Record the current mouse position as a launch-flow click point
-        (fraction of the game window) into launch_clicks_file. Hover each menu
-        button (Play ▶ Practice ▶ mode ▶ map ▶ GO) and press this hotkey in
-        order; the auto-launcher replays them."""
+        """Record the current mouse position as the NEXT launch-flow click
+        point (fraction of the game window), one shared list for however many
+        clicks your CS2 menu needs. Hover each button in order (Play, Practice,
+        mode, GO, ...) and press this hotkey; the auto-launcher replays them
+        in the order recorded. Press reset_click first if starting over."""
         try:
             from pynput.mouse import Controller
             x, y = Controller().position
@@ -337,14 +357,25 @@ class CS2Bot:
             return
         fx = (x - gw.left) / gw.width
         fy = (y - gw.top) / gw.height
-        path = self.config.movement.launch_clicks_file
+        path = os.path.join(self.config.movement.maps_dir, "launch_clicks.txt")
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "a", encoding="utf-8") as f:
-                f.write(f"{fx:.4f}, {fy:.4f}  # launch click\n")
-            logger.info(f"Recorded launch click ({fx:.4f}, {fy:.4f}) -> {path}")
+                f.write(f"{fx:.4f}, {fy:.4f}\n")
+            n = sum(1 for _ in open(path, encoding="utf-8"))
+            logger.info(f"Recorded launch click #{n} ({fx:.4f}, {fy:.4f}) -> {path}")
         except Exception as e:
             logger.error(f"Record click write failed: {e}")
+
+    def _reset_clicks(self) -> None:
+        """Clear the recorded launch-click list so you can start over."""
+        path = os.path.join(self.config.movement.maps_dir, "launch_clicks.txt")
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+            logger.info("Cleared recorded launch clicks - start recording again with ctrl+k.")
+        except Exception as e:
+            logger.error(f"Reset clicks failed: {e}")
 
     def _shutdown(self, *args) -> None:
         """Signal shutdown."""
@@ -771,9 +802,10 @@ def detection_process(
         )
 
     def _load_launch_clicks():
-        """(x_frac, y_frac) click points: the recorded file overrides the
-        config list if present (so ctrl+k-recorded points win)."""
-        path = config.movement.launch_clicks_file
+        """(x_frac, y_frac) click points: one shared recorded list
+        (movement/maps/launch_clicks.txt, ctrl+k) overrides the config
+        fallback if present - however many clicks your CS2 menu needs."""
+        path = os.path.join(config.movement.maps_dir, "launch_clicks.txt")
         pts = []
         if os.path.exists(path):
             try:
@@ -784,7 +816,7 @@ def detection_process(
                     a, b = line.replace(",", " ").split()[:2]
                     pts.append((float(a), float(b)))
             except Exception as e:
-                logger.warning(f"launch_clicks_file parse failed: {e}")
+                logger.warning(f"launch_clicks file parse failed: {e}")
         return pts or list(config.movement.launch_clicks)
 
     def _launch_by_clicks():
@@ -901,13 +933,17 @@ def detection_process(
         if target_selector.filter_enemies(detections):
             last_enemy_seen_time = time.perf_counter()
 
-        # Process if activated. Note we call the selector even when
-        # `detections` is empty: a momentary zero-detection frame must go
-        # through the sticky-lock grace logic (which holds the lock for a
-        # few frames) rather than being treated as an instant target loss -
-        # otherwise the grace period would be defeated by full-frame
-        # dropouts before it ever helped.
-        if activated.is_set():
+        # Process if activated AND actually in a match - not in the CS2 menu
+        # (in_match from the previous frame's map-detection; one frame of lag
+        # is harmless, in_match itself only flips on a ~1s+ timescale). Stops
+        # aim/shoot from firing at menu artwork/UI while sitting in the menu,
+        # e.g. with auto_activate_all always leaving `activated` set.
+        # Note we call the selector even when `detections` is empty: a
+        # momentary zero-detection frame must go through the sticky-lock
+        # grace logic (which holds the lock for a few frames) rather than
+        # being treated as an instant target loss - otherwise the grace
+        # period would be defeated by full-frame dropouts before it helped.
+        if activated.is_set() and state.get("in_match", True):
             # select best target
             target = target_selector.select_best_target(
                 detections,
@@ -920,9 +956,18 @@ def detection_process(
             # sits on screen), redo the selection forcing body (the sticky
             # radius still re-locks onto the same enemy's body box, not a
             # fresh target).
-            if target is not None and target.is_head:
+            if target is not None and target.is_head and not target_selector.last_pick_was_held:
+                # Skip entirely on a held (stale) target: this frame is
+                # already a no-op for aim/mouse below, and re-querying
+                # select_best_target here would count a second miss against
+                # the grace budget for the same frame (it hits the same
+                # miss path again since detections didn't change).
                 head_angle = fov_mouse.angular_height(target.y1, target.y2)
-                if head_angle < config.aim.head_min_angular_size:
+                too_small = target_selector.resolve_head_size(
+                    head_angle, config.aim.head_min_angular_size,
+                    config.aim.head_size_hysteresis_deg,
+                )
+                if too_small:
                     target = target_selector.select_best_target(
                         detections,
                         max_distance=config.aim.max_assist_distance,
@@ -942,7 +987,7 @@ def detection_process(
                 is_shooting = False
                 logger.info("Stopped shooting (deactivated)")
 
-        if target is not None:
+        if target is not None and not target_selector.last_pick_was_held:
                 # A big jump vs. last frame means this is a different
                 # target, not the same one moving/jittering - reset the
                 # filter so it snaps to the new target instead of easing
@@ -1015,6 +1060,21 @@ def detection_process(
                     # Note: Removed one_shot clear here so it tracks continuously
                     pass
 
+                # Full per-frame breakdown WHILE SHOOTING only (naturally
+                # bounded to burst windows, not spammy outside a gunfight) -
+                # raw detection -> filtered -> recoil comp -> final move, so
+                # a reported "flies off target" can be traced to exactly
+                # which term did it instead of guessing at config knobs.
+                if is_shooting:
+                    logger.info(
+                        f"SHOT-DBG raw=({target.aim_x:.1f},{target.aim_y:.1f}) "
+                        f"filt=({filtered_x:.1f},{filtered_y:.1f}) "
+                        f"comp=({comp_x:.1f},{comp_y:.1f}) "
+                        f"move=({aim_result.mouse_x:.0f},{aim_result.mouse_y:.0f}) "
+                        f"dist={aim_result.pixel_distance:.1f}px "
+                        f"weapon={current_weapon} mult={recoil_manager._multiplier_for(current_weapon):.2f}"
+                    )
+
                 # Auto-shoot if enabled and aimed close enough.
                 # Hysteresis: use a tight distance to START firing but a
                 # looser one to KEEP firing, so small aim wobble around the
@@ -1081,8 +1141,19 @@ def detection_process(
                         target.aim_y,
                         color=(0, 255, 0),
                     )
+        elif target is not None:
+            # Held (stale) target during a brief detection blip - keep
+            # firing/lock exactly as they are (don't stop, don't reset
+            # recoil), but do NOT move the mouse or feed this frozen point
+            # into the position filter: the filter would read "velocity 0"
+            # while held, then a spurious huge velocity the instant fresh
+            # data resumes wherever the enemy actually is by then - THAT was
+            # overshooting the aim past the target ("улітає") once the blip
+            # cleared. Simply do nothing this frame; resumes cleanly next
+            # frame once select_best_target returns a fresh match.
+            pass
         else:
-            # No target, release if was shooting
+            # Genuinely no target, release if was shooting
             if is_shooting:
                 mouse.release()
                 is_shooting = False
@@ -1609,12 +1680,60 @@ def preview_process(
     logger.info("Stopped")
 
 
+def _launch_steam_uri(uri: str) -> None:
+    """Launch a steam:// URI via the steam binary directly (xdg-open is
+    unreliable across distros/desktops - version-dependent MIME/scheme
+    handling). When this process is root (needed for the `keyboard` hotkey
+    lib on Linux), Steam runs as the desktop user, so root can't reach its
+    session - drop to SUDO_USER via `sudo -u` first."""
+    steam_bin = shutil.which("steam") or "/usr/bin/steam"
+    cmd = [steam_bin, uri]
+    if os.geteuid() == 0:
+        target_user = os.environ.get("SUDO_USER")
+        if not target_user:
+            logger.warning("Running as root with no SUDO_USER set - can't "
+                           "reach the desktop user's Steam session.")
+            return
+        cmd = ["sudo", "-u", target_user] + cmd
+    subprocess.Popen(cmd)
+
+
+def _ensure_cs2_running(config: AppConfig) -> None:
+    """If the CS2 window isn't found, launch it via Steam and wait for it (up
+    to cs2_launch_timeout_s) instead of silently capturing a blank fallback
+    region. Timing knobs live in config.py (AppConfig)."""
+    timeout_s = config.cs2_launch_timeout_s
+    poll_s = config.cs2_launch_poll_s
+    try:
+        get_window_rect_safe(config.window_title, config.border_offsets)
+        return
+    except Exception:
+        pass
+    logger.info("CS2 not running - launching via Steam...")
+    try:
+        _launch_steam_uri("steam://rungameid/730")
+    except Exception as e:
+        logger.warning(f"Could not launch Steam: {e}")
+        return
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            get_window_rect_safe(config.window_title, config.border_offsets)
+            logger.info("CS2 window found.")
+            return
+        except Exception:
+            time.sleep(poll_s)
+    logger.warning(f"CS2 still not found after {timeout_s:.0f}s - continuing anyway.")
+
+
 def main() -> int:
     """
     Main entry point. All settings live in config.py (create_default_config())
     - edit AimConfig/FOVConfig/DetectorConfig/AppConfig there, not here.
     """
     config = create_default_config()
+    if sys.platform.startswith("linux"):
+        _ensure_cs2_running(config)
 
     # Find the CS2 window and derive the actual capture region from it.
     # get_window_rect_safe auto-picks the right backend for this OS (Linux

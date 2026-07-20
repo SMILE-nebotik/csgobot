@@ -106,7 +106,23 @@ def pick_mouse_backend():
     for name in ("xtest_relative", "pynput", "pyautogui", "win32", "pydirectinput"):
         if name in available:
             return get_mouse_controls(name), name
-    raise RuntimeError(f"Немає доступного бекенду миші (знайдено: {available})")
+    # Nothing loaded - almost always means this was run with the wrong
+    # Python (system python instead of venv/bin/python, which is where
+    # Xlib/pynput are actually installed). Say so explicitly instead of
+    # just "found: []", which gives no clue why.
+    hint = ""
+    if not sys.executable.endswith(("/venv/bin/python", "/venv/bin/python3")):
+        hint = (f"\nСхоже, запущено НЕ через venv (поточний інтерпретатор: "
+                f"{sys.executable}) - спробуй:\n"
+                f"    venv/bin/python {' '.join(sys.argv)}")
+    try:
+        from controls.mouse import _LOAD_ERRORS
+        errors = "\n".join(f"  {n}: {e}" for n, e in _LOAD_ERRORS.items())
+    except Exception:
+        errors = ""
+    raise RuntimeError(
+        f"Немає доступного бекенду миші (знайдено: {available}){hint}\n{errors}"
+    )
 
 
 def _disable_keyboard_if_unusable():
