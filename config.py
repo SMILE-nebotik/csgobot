@@ -842,3 +842,5 @@ def _apply_gui_overrides(config: AppConfig) -> None:
         config.preview.enabled = bool(data["preview_enabled"])
     if "auto_activate_all" in data:
         config.auto_activate_all = bool(data["auto_activate_all"])
+    from presets import apply_preset
+    apply_preset(config.aim, data.get("aggression", "medium"))

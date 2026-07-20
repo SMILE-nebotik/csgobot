@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config as botconfig
+from presets import AGGRESSION_PRESETS, PRESET_LABELS
 
 ROOT = Path(__file__).resolve().parent
 MAPS_DIR = ROOT / "movement" / "maps"
@@ -52,6 +53,17 @@ def _available_models():
 
 
 CLICKS_FILE = MAPS_DIR / "launch_clicks.txt"
+
+
+def _current_aggression() -> str:
+    """Preset name isn't a field on AppConfig - read gui_config.json directly."""
+    try:
+        import json
+        data = json.loads(botconfig.GUI_CONFIG_PATH.read_text(encoding="utf-8"))
+        name = data.get("aggression", "medium")
+        return name if name in AGGRESSION_PRESETS else "medium"
+    except Exception:
+        return "medium"
 
 
 def _click_points_count():
@@ -91,6 +103,15 @@ class MainWindow(QMainWindow):
         self._select(self.mission_box, cur.movement.mission)
         form.addWidget(QLabel("Місія"))
         form.addWidget(self.mission_box)
+
+        self.aggression_box = QComboBox()
+        for key in ("calm", "medium", "aggressive"):
+            self.aggression_box.addItem(PRESET_LABELS[key], userData=key)
+        i = self.aggression_box.findData(_current_aggression())
+        if i >= 0:
+            self.aggression_box.setCurrentIndex(i)
+        form.addWidget(QLabel("Агресивність прицілювання"))
+        form.addWidget(self.aggression_box)
 
         self.preview_box = QCheckBox("Показувати прев'ю")
         self.preview_box.setChecked(cur.preview.enabled)
@@ -165,11 +186,13 @@ class MainWindow(QMainWindow):
             "mission": self.mission_box.currentText(),
             "preview_enabled": self.preview_box.isChecked(),
             "auto_activate_all": self.auto_activate_box.isChecked(),
+            "aggression": self.aggression_box.currentData(),
         }
         botconfig.GUI_CONFIG_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
     def _toggle_inputs(self, enabled: bool) -> None:
-        for w in (self.model_box, self.mission_box, self.preview_box, self.auto_activate_box):
+        for w in (self.model_box, self.mission_box, self.preview_box,
+                  self.auto_activate_box, self.aggression_box):
             w.setEnabled(enabled)
 
     def _play(self) -> None:
