@@ -99,20 +99,21 @@ class DetectorConfig:
     # the model actually sees native 640x640 content instead of a
     # downscaled 1920x1080 frame.
     #
-    # Switched from cs2_yolov8s_640 to cs2_yolo11n_640 (2026-07-19): freshly
-    # trained on the full 5528-image "prepared" dataset (same one the old
-    # model came from) with clean 600-epoch convergence - test-split mAP50
-    # 0.845, mAP50-95 0.575 (per-class: c 0.938, ch 0.693, ch/th noticeably
-    # weaker than body classes - heads are small/harder, worth another look
-    # if headshots feel unreliable). Re-exported the same way via
-    # tools/export_tensorrt.py; inference speed is comparable to the old
-    # engine (~230 vs ~300 FPS model-only) and both are far above what the
-    # rest of the pipeline needs, so that's not the deciding factor here -
-    # the bigger, cleanly-labeled training run is.
-    # TEMP (2026-07-19): switched back to the old yolov8s engine for a
-    # side-by-side in-game test against the new yolo11n. Swap back to
-    # "./yolov8/cs2_yolo11n_640.engine" when done comparing.
-    weights_path: str = "./yolov8/cs2_yolov8s_640.engine"
+    # Switched to cs2_yolo26n_640 (2026-07-20): newest architecture, trained
+    # on the same 5528-image "prepared" dataset with an efficient recipe
+    # (batch=32, cache=disk, cos_lr, patience=60). Best test-split result of
+    # every model trained so far: mAP50=0.882, mAP50-95=0.585 (was
+    # yolov8s_640 - untested here but the oldest/weakest of the three;
+    # yolo11n_640 was 0.845/0.575). Per-class (test): c=0.936, t=0.941 (body,
+    # strong), ch=0.787, th=0.864 (head, weaker as always - heads are
+    # small/harder). Switched in (2026-07-20) after the user reported the
+    # bot losing gunfights to CS2 bots ("тупить") - a more accurate detector
+    # is the most direct, lowest-risk lever for that (doesn't touch any of
+    # the aim smoothing/timing math). Exported via tools/export_tensorrt.py.
+    # If it still loses fights after this, the next things to check are
+    # confidence_threshold/head_confidence below, NOT this file's model -
+    # change one at a time.
+    weights_path: str = "./yolov8/cs2_yolo26n_640.engine"
     confidence_threshold: float = 0.7
     iou_threshold: float = 0.2
 
@@ -156,6 +157,12 @@ class AutoReloadConfig:
     reload_fraction: float = 0.5   # reload when clip < this * full magazine
     key: str = "r"
     cooldown_s: float = 2.5
+    # An enemy must have been OUT OF SIGHT for at least this long before a
+    # reload is allowed - not just "not on screen this exact frame" (2026-07-20,
+    # user: ducking behind a crate for 1-2s was triggering an instant reload
+    # right before they popped back out). Raise if it still reloads too eagerly
+    # during brief peeks; lower if it now waits noticeably too long in a lull.
+    no_enemy_grace_s: float = 2.0
 
 
 @dataclass
@@ -166,7 +173,10 @@ class DamageScanConfig:
     comes into view mid-sweep, normal aim takes over instantly. Needs GSI for
     health. Complements audio orientation - whichever spots the threat first.
     """
-    enabled: bool = True
+    # TEMP disabled (2026-07-20): fights with navigation and rarely finds the
+    # attacker in practice - user reported it works badly. Turn back on once
+    # it's reworked (better trigger condition / doesn't fight movement).
+    enabled: bool = False
     # A real ~180 turn to look behind, computed from the sensitivity (x360) so
     # it always lands ~turn_degrees regardless of sens - the old fixed
     # yaw_per_frame*frames only reached ~126 and felt sluggish.
@@ -238,9 +248,16 @@ class AimConfig:
     # remaining distance - still a fast geometric convergence, not a slow
     # crawl, just gentler). 4.0 was too slow in practice - it also delays
     # auto-shoot, since the aim has to close to within shoot_start_distance
-    # before firing even starts. Lowered for a snappier lock. Raise toward
-    # 3-4 if it feels twitchy/overshoots; lower toward 1.0 for max speed.
-    smoothing_factor: float = 1.5
+    # before firing even starts. History (2026-07-20): lowered to 1.2 earlier
+    # this day alongside filter_beta AND prediction_lead_ms - that 3-way
+    # combo overshot/flew past the target, reverted all three to be safe.
+    # User then confirmed tracking itself is fine ("підводиться нормально")
+    # but wants the aim-then-fire moment snappier - so THIS TIME only this
+    # ONE knob moves (filter_beta/prediction_lead_ms stay at their safe
+    # 0.5/0.0), a smaller step than before (1.3, not 1.2). If it overshoots
+    # again, THIS is the only new variable, so it's unambiguous. If it's
+    # still not enough, raise toward 1.0; if it overshoots, back to 1.5.
+    smoothing_factor: float = 1.3
 
     # Smoothing to use instead of smoothing_factor while actively firing.
     # A locked, actively-shot target needs to correct FAST to keep up with
@@ -258,7 +275,11 @@ class AimConfig:
     # - filter_beta: higher = tracks a moving target with less lag (a bit
     #   more residual jitter). Raise if the crosshair trails behind/next
     #   to moving targets instead of landing on them, especially at range
-    #   where the hitbox is small enough that any lag misses it.
+    #   where the hitbox is small enough that any lag misses it. REVERTED
+    #   (2026-07-20): raised to 0.7 same day, but combined with the
+    #   smoothing_factor/prediction_lead_ms changes made the same day it
+    #   caused overshoot ("перелітає ціль") - back to the known-good value.
+    #   Change this one alone next time if it still feels laggy.
     filter_min_cutoff: float = 1.0
     filter_beta: float = 0.5
     filter_dcutoff: float = 1.0
@@ -269,7 +290,15 @@ class AimConfig:
     # detection jitter into sideways aim error and can overshoot on a
     # velocity spike, so only turn it on (try 10-20) if the aim clearly
     # trails moving targets - max_prediction_px bounds how far it can ever
-    # shove the aim in one frame.
+    # shove the aim in one frame. REVERTED to 0 (2026-07-20): briefly turned
+    # on at 8 the same day, but this is literally an "aim ahead of where the
+    # target IS right now" mechanism - the single most likely cause of
+    # "перелітає ціль" (flies past target) the user then reported, especially
+    # right after a fresh lock where the position filter's velocity estimate
+    # is still settling from the reset and can read artificially high. Leave
+    # at 0 during acquisition; if it's genuinely lagging on fast-moving
+    # targets, raise this ALONE (not together with smoothing_factor/
+    # filter_beta) so a regression stays isolable.
     prediction_lead_ms: float = 0.0
 
     # Lead used instead of prediction_lead_ms while actively firing. Even
@@ -312,6 +341,17 @@ class AimConfig:
     # before the forced pause / second burst attempt - shorter bursts spray
     # fewer bullets before recoil accumulates too far off-target anyway.
     burst_fire_ms: Optional[float] = 250.0
+    # REVERTED (2026-07-20): raised 120->200 same day to give the aim more
+    # time to settle between bursts, but this made the shooting-mouse jerk
+    # MORE noticeable, not less. Root cause is in aiming/recoil.py
+    # (RecoilCompensator, marked "experimental" in its own docstring): every
+    # start_firing() hard-resets _applied_x/_applied_y to 0 and comp_x/comp_y
+    # snaps straight to 0 the instant is_shooting goes False - so each burst
+    # stop/restart is a visible pull-then-release-then-repull, and a LONGER
+    # pause just gives more time to actually perceive that snap. Reverted to
+    # 120 (the pre-round-5 value) since it's the lever I moved this session;
+    # actually smoothing that reset is a separate, bigger task in recoil.py
+    # if it's still bothersome after this revert.
     burst_pause_ms: float = 120.0
 
     # Auto-shoot settings
@@ -321,9 +361,16 @@ class AimConfig:
     # shoot_start_distance of the target, and keep firing until it drifts
     # past shoot_release_distance. The gap stops the rapid start/stop
     # flicker you get from a single threshold when the aim wobbles right
-    # around it on a moving target.
-    shoot_start_distance: float = 15.0
-    shoot_release_distance: float = 35.0
+    # around it on a moving target. Raised 15->20 / 35->40 (2026-07-20, user:
+    # tracking is fine but "навестися і вистрілити" - the moment BEFORE the
+    # first shot - feels sluggish): this is the gate itself, separate from
+    # smoothing_factor (which governs how fast the crosshair MOVES) - firing
+    # now doesn't need to converge quite as tightly first, so the first shot
+    # comes sooner without changing the actual tracking speed/math at all.
+    # Any body/head hitbox easily absorbs 20px at normal engagement range;
+    # tighten back toward 15/35 if it starts firing visibly off-target.
+    shoot_start_distance: float = 20.0
+    shoot_release_distance: float = 40.0
 
     # Recoil compensation
     recoil: RecoilConfig = field(default_factory=RecoilConfig)
@@ -486,6 +533,14 @@ class MovementConfig:
     # through a curved/jittered WindMouse path instead of one rigid delta. Aim
     # tracking is intentionally left precise (not humanized).
     humanize_mouse: bool = True
+    # Human-like WALK drift: while walking straight toward a waypoint (never
+    # during turn-in-place/recover/kickstart, and NEVER touching the mouse -
+    # aim stays exactly as precise), occasionally strafe a few frames to one
+    # side so the path isn't a perfectly straight robotic line. Pure keyboard,
+    # self-corrects via the next steering frame.
+    human_walk_wobble: bool = True
+    wobble_chance_per_sec: float = 0.12    # avg one wobble episode every ~8s
+    wobble_duration_frames: Tuple[int, int] = (3, 7)  # ~0.06-0.14s @ 50fps
 
     # --- auto map detect + auto-launch (movement/map_detector.py) ---
     # auto_map: recognise the current map from the radar (matched against the

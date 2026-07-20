@@ -14,6 +14,7 @@ FOVMouseMovement.angle_to_mouse x360 calibration as the aimbot, so a degree
 of steering is the same magnitude a degree of aiming would be.
 """
 
+import random
 from collections import deque
 from dataclasses import dataclass, field
 from math import atan2, degrees, hypot
@@ -82,6 +83,9 @@ class MapNavigator:
         self._recover_frames = 0
         self._recover_side = "d"             # alternates each recovery episode
         self._last_stuck_pos: Optional[Tuple[float, float]] = None
+        self._wobble_frames_left = 0         # human-walk strafe drift (see _walk_keys)
+        self._wobble_key: Optional[str] = None
+        self._wobble_last_t: Optional[float] = None
         self._facing_ema: Optional[float] = None  # smoothed facing angle
         self._turning = False                # turn-in-place hysteresis state
         self._yaw_ema = 0.0                  # smoothed yaw output
@@ -163,6 +167,9 @@ class MapNavigator:
         self._recover_frames = 0
         self._last_stuck_pos = None
         self._last_goal_pt = None
+        self._wobble_frames_left = 0
+        self._wobble_key = None
+        self._wobble_last_t = None
 
     def _smooth_facing(self, facing: Optional[float]) -> Optional[float]:
         """Damp the (jumpy) cone-read facing: EMA on the angle, and reject
@@ -262,6 +269,31 @@ class MapNavigator:
         cap = self.cfg.max_turn_per_frame
         yaw = max(-cap, min(cap, yaw))
         return int(yaw), abs(err)
+
+    def _walk_keys(self, base_keys, now: float) -> set:
+        """base_keys plus an occasional brief strafe drift while walking
+        straight, so patrol doesn't look like a robot tracing a perfect line -
+        real players drift a little. Only called from the plain "walking
+        forward" branch (never during turn-in-place/recover/kickstart), and
+        NEVER touches the mouse - aim stays exactly as precise as before."""
+        if not getattr(self.cfg, "human_walk_wobble", False):
+            return base_keys
+        if self._wobble_last_t is None:
+            self._wobble_last_t = now
+        dt = max(0.0, now - self._wobble_last_t)
+        self._wobble_last_t = now
+
+        if self._wobble_frames_left > 0:
+            self._wobble_frames_left -= 1
+            return base_keys | {self._wobble_key}
+
+        rate = getattr(self.cfg, "wobble_chance_per_sec", 0.0)
+        if rate > 0 and random.random() < rate * dt:
+            lo, hi = getattr(self.cfg, "wobble_duration_frames", (3, 7))
+            self._wobble_frames_left = random.randint(lo, hi)
+            self._wobble_key = random.choice(("a", "d"))
+            return base_keys | {self._wobble_key}
+        return base_keys
 
     def _detect_stuck(self, pos):
         if self._last_stuck_pos is None:
@@ -365,4 +397,4 @@ class MapNavigator:
             self._stuck_frames = 0
             self._recover_side = "a" if self._recover_side == "d" else "d"
             return _recover_cmd()
-        return NavCommand(keys=base_keys, yaw=yaw, state=state)
+        return NavCommand(keys=self._walk_keys(base_keys, now), yaw=yaw, state=state)

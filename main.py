@@ -42,6 +42,7 @@ from aiming.one_euro_filter import OneEuroFilter2D
 from aiming.minimap import MinimapReader
 from gsi import run_gsi_server
 from gsi.weapon_map import mag_size
+from movement.map_state import strip_map_prefix
 
 # Pixel jump in a target's aim point (frame to frame) large enough that we
 # treat it as a different target rather than the same one moving/jittering -
@@ -673,6 +674,9 @@ def detection_process(
     else:
         logger.warning("No keyboard backend available (auto-reload off)")
     last_reload_time = 0.0
+    # Last time an enemy was actually visible on screen (any frame, not just
+    # while the reload gate itself is checked) - drives the reload grace below.
+    last_enemy_seen_time = -1e9   # -inf sentinel: "never seen" doesn't block reload
 
     # Damage-scan state: sweep the view to find an unseen attacker on a GSI
     # health drop (see AimConfig.damage_scan). The per-frame yaw is derived
@@ -737,21 +741,16 @@ def detection_process(
         logger.warning("config.movement.enabled=True but config.minimap.enabled=False - "
                        "movement needs the minimap for position; movement off.")
 
-    # Auto map detection (movement/map_detector.py): recognise the map from the
-    # radar and switch navdata; auto-launch a bots match when it stays unknown.
+    # Auto map detection (movement/map_detector.py + movement/map_state.py):
+    # recognise the map from GSI/radar, switch navdata, auto-launch when
+    # unknown too long. The debounce/timing state machine is its own tested
+    # class (movement/map_state.py) - see tools/verify scripts for its
+    # behaviour under a clean "GSI reports a new map every frame" scenario.
     map_detector = None
-    cand_map = None                 # map currently accumulating stability
-    cand_frames = 0
-    last_match_time = 0.0           # perf_counter we last had an "in a match" signal
-    last_launch_time = -1e9         # allow the very first auto-launch immediately
-
-    def _strip_map_prefix(name):
-        for pre in ("de_", "cs_", "ar_"):
-            if name and name.startswith(pre):
-                return name[len(pre):]
-        return name
+    map_tracker = None
     if config.movement.enabled and minimap_reader is not None and config.movement.auto_map:
         from movement.map_detector import MapDetector
+        from movement.map_state import MapStateTracker
         map_detector = MapDetector(config.movement.map_sig_dir,
                                    navdata_dir=config.movement.navdata_dir,
                                    source=config.movement.auto_map_source,
@@ -759,6 +758,17 @@ def detection_process(
         logger.info(f"Auto-map on (source={config.movement.auto_map_source}): "
                     f"{len(map_detector._sigs)} map signature(s) loaded "
                     f"[{', '.join(sorted(map_detector._sigs)) or 'none'}]")
+
+        def _has_navdata(map_name: str) -> bool:
+            return os.path.exists(os.path.join(config.movement.maps_dir, f"{map_name}.json"))
+
+        map_tracker = MapStateTracker(
+            cone_sticky_s=config.movement.cone_sticky_s,
+            unknown_secs=config.movement.unknown_secs,
+            relaunch_cooldown_s=config.movement.relaunch_cooldown_s,
+            stable_frames=config.movement.auto_map_stable_frames,
+            has_navdata=_has_navdata,
+        )
 
     def _load_launch_clicks():
         """(x_frac, y_frac) click points: the recorded file overrides the
@@ -881,6 +891,15 @@ def detection_process(
 
         # Run detection
         detections = detector.detect(img, verbose=False)
+
+        # Track "last time an enemy was actually visible" UNCONDITIONALLY
+        # (not just inside the reload gate below) - a target briefly ducking
+        # behind a crate for a second is not "the enemy is gone", and reload
+        # should stay blocked through that dip instead of firing on the very
+        # first empty frame ("якшо противник зайде за ящик воно зразу
+        # перезаряджається, а він може винирнути").
+        if target_selector.filter_enemies(detections):
+            last_enemy_seen_time = time.perf_counter()
 
         # Process if activated. Note we call the selector even when
         # `detections` is empty: a momentary zero-detection frame must go
@@ -1099,7 +1118,11 @@ def detection_process(
             ammo_reserve = state.get("ammo_reserve", -1)
             reloading = state.get("weapon_reloading", False)
             now = time.perf_counter()
-            no_enemies = not target_selector.filter_enemies(detections)
+            # Grace period, not an instant per-frame check: an enemy has to
+            # have been OUT of sight for a while, not just this one frame -
+            # otherwise ducking behind a crate for 1-2s triggers an instant
+            # reload right before they pop back out.
+            no_enemies = (now - last_enemy_seen_time) >= config.aim.auto_reload.no_enemy_grace_s
             # Threshold = fraction of THIS weapon's full magazine (per-gun).
             threshold = max(1, int(mag_size(current_weapon)
                                    * config.aim.auto_reload.reload_fraction))
@@ -1159,73 +1182,65 @@ def detection_process(
         engaging = activated.is_set() and (target is not None or engage_grace_left > 0)
 
         # --- "In a match?" + which map + auto-launch ---
-        # Signal priority:
+        # Signal priority (see movement/map_state.py for the timing/debounce
+        # state machine itself - it's isolated there so it's unit-tested,
+        # not re-derived by reading this loop):
         #   1. GSI (exact, from the game itself): player.activity says
         #      "playing" vs "menu", and map.name gives the exact map. This is
         #      the reliable answer - no guessing from the radar image (which
         #      false-positived "in a match" in the menu). Needs the GSI cfg
-        #      with "map"/"player_id" (both in gamestate_integration_cs2bot.cfg).
+        #      with "map"/"player_id" (both in gamestate_integration_cs2bot.cfg)
+        #      installed in CS2's cfg folder AND CS2 restarted - if map
+        #      switching isn't happening, that's the first thing to check
+        #      (the DEBUG log below shows which source is actually active).
         #   2. Fallback (no GSI): match the radar to a navmesh silhouette.
         #   3. Neither available: assume in a match (don't block movement).
         now_m = time.perf_counter()
         gsi_activity = state.get("gsi_activity")
         gsi_map = state.get("gsi_map")
         det_map, det_score = None, 0.0
+        map_source = "none"
         if state.get("gsi_alive") and gsi_activity is not None:
+            map_source = "gsi"
             in_match_raw = (gsi_activity == "playing")
             if gsi_map:
-                det_map = _strip_map_prefix(gsi_map)
+                det_map = strip_map_prefix(gsi_map)
         elif map_detector is not None and radar_crop is not None:
+            map_source = "navmesh"
             det_map, det_score = map_detector.detect(radar_crop)
             in_match_raw = det_map is not None
         else:
             in_match_raw = True
-        # Sticky so a one-frame signal dropout doesn't flip us to "menu"
-        # (stopping movement / arming a false launch).
-        if in_match_raw:
-            last_match_time = now_m
-        secs_since_match = now_m - last_match_time
-        in_match = secs_since_match < config.movement.cone_sticky_s
-        state_writes["in_match"] = in_match
-        state_writes["detected_map"] = det_map if in_match_raw else None
+        logger.debug(f"map-detect source={map_source} activity={gsi_activity} "
+                     f"gsi_map={gsi_map} det_map={det_map} in_match_raw={in_match_raw}")
 
-        if config.movement.auto_map and movement_activated.is_set():
-            if not in_match:
-                # Menu / not in a game -> auto-launch a bots match.
-                cand_map, cand_frames = None, 0
-                if (config.movement.auto_launch and not engaging
-                        and secs_since_match >= config.movement.unknown_secs
-                        and now_m - last_launch_time >= config.movement.relaunch_cooldown_s):
-                    state_writes["launching"] = True
-                    shared_state.update(state_writes)   # show it before we block
-                    _launch_practice()
-                    last_launch_time = now_m
-                    state_writes["launching"] = False
+        in_match = True
+        if map_tracker is not None:
+            decision = map_tracker.update(
+                now_m, in_match_raw, det_map, current_map,
+                engaging, config.movement.auto_launch and movement_activated.is_set())
+            in_match = decision.in_match
+            state_writes["in_match"] = in_match
+            state_writes["detected_map"] = decision.detected_map
+
+            if decision.should_launch:
+                state_writes["launching"] = True
+                shared_state.update(state_writes)   # show it before we block
+                _launch_practice()
+                state_writes["launching"] = False
             else:
                 state_writes["launching"] = False
-                # In a game: switch navdata to the recognised map once it's
-                # stable AND we actually have navdata for it (skip maps we
-                # don't ship a graph for, e.g. Office/Italy).
-                if (det_map is not None and navigator is not None
-                        and det_map != current_map):
-                    if det_map == cand_map:
-                        cand_frames += 1
-                    else:
-                        cand_map, cand_frames = det_map, 1
-                    have_nav = os.path.exists(os.path.join(
-                        config.movement.maps_dir, f"{det_map}.json"))
-                    if (have_nav
-                            and cand_frames >= config.movement.auto_map_stable_frames):
-                        try:
-                            navigator = build_navigator(det_map)
-                            if held_keys:
-                                _release_all_keys(keyboard_ctl, held_keys)
-                            current_map = det_map
-                            state_writes["current_map"] = det_map
-                            logger.info(f"Auto-switched map -> {det_map}")
-                        except Exception as e:
-                            logger.error(f"Auto map switch to {det_map} failed: {e}")
-                        cand_frames = 0
+
+            if decision.should_switch_to is not None and navigator is not None:
+                try:
+                    navigator = build_navigator(decision.should_switch_to)
+                    if held_keys:
+                        _release_all_keys(keyboard_ctl, held_keys)
+                    current_map = decision.should_switch_to
+                    state_writes["current_map"] = current_map
+                    logger.info(f"Auto-switched map -> {current_map}")
+                except Exception as e:
+                    logger.error(f"Auto map switch to {decision.should_switch_to} failed: {e}")
 
         hp = state.get("health")
 

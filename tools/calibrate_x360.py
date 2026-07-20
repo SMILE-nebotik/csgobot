@@ -1,245 +1,315 @@
 """
-x360 Calculator for CS2/CSGO
+x360 calibration for CS2/CSGO.
 
-This tool calculates the x360 value based on your in-game sensitivity settings.
+x360 = mouse units for a full 360 turn. The formula-only value
+(360 / (0.022 * sensitivity)) assumes NOTHING between your mouse and the
+game's yaw except that constant - but raw input scaling, OS pointer
+acceleration, per-call overhead of the injection backend, and DPI/polling
+quirks vary per machine, so the formula value can be off in practice. This
+tool has two modes:
 
-CS2/CSGO uses a fixed yaw rate of 0.022 degrees per mouse count at sensitivity 1.0.
-This means:
-    x360 = 360 / (0.022 * sensitivity) = 16363.6 / sensitivity
-
-For example:
-    - Sensitivity 1.0  → x360 = 16364
-    - Sensitivity 2.0  → x360 = 8182
-    - Sensitivity 0.5  → x360 = 32727
+  --sensitivity   the old formula-only calculation (a good STARTING guess,
+                   not a substitute for measuring on your own hardware).
+  --live          measure it for real: turn a full 360 using the bot's OWN
+                   mouse backend (the exact injection path aiming/movement
+                   use), then nudge the view back to your exact starting
+                   point with the arrow keys. Whatever nudge that took IS
+                   the correction - no eyeballing/guessing "was that short
+                   or long". Same proven method as
+                   calibrate_sensitivity_curve.py's per-angle nudge, applied
+                   directly to the one number that matters most.
+                   At the end it offers to write the result straight into
+                   config.py's FOVConfig.x360, or just print it to paste
+                   yourself - your call.
 
 Usage:
-    python calibrate_x360.py                    # Interactive mode
-    python calibrate_x360.py --sensitivity 1.5  # Direct calculation
-    python calibrate_x360.py --test 16364       # Test a value in-game
+    python tools/calibrate_x360.py                    # interactive formula calculator
+    python tools/calibrate_x360.py --sensitivity 1.5   # direct formula calculation
+    python tools/calibrate_x360.py --live              # measure on THIS hardware
+    python tools/calibrate_x360.py --live --apply      # measure and auto-write, no prompt
 """
 
-import sys
 import argparse
+import re
+import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 try:
     import keyboard
 except ImportError:
     keyboard = None
 
+from controls.mouse import get_mouse_controls, list_mouse_controls
 
-# CS2/CSGO constants
-# The game uses 0.022 degrees per mouse count at sensitivity 1.0
+# CS2/CSGO constants: the game uses 0.022 degrees per mouse count at
+# sensitivity 1.0.
 CSGO_YAW = 0.022
 BASE_X360 = 360.0 / CSGO_YAW  # = 16363.636...
 
+CAPS_LOCK_SCANCODE = 58
+CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.py"
+
 
 def calculate_x360(sensitivity: float, m_yaw: float = CSGO_YAW) -> int:
-    """
-    Calculate x360 from sensitivity.
-
-    Args:
-        sensitivity: In-game sensitivity value
-        m_yaw: Yaw rate (default 0.022 for CS2/CSGO)
-
-    Returns:
-        x360 value (mouse counts for 360 degree turn)
-    """
     if sensitivity <= 0:
         raise ValueError("Sensitivity must be positive")
-
-    x360 = 360.0 / (m_yaw * sensitivity)
-    return int(round(x360))
+    return int(round(360.0 / (m_yaw * sensitivity)))
 
 
 def calculate_sensitivity(x360: int, m_yaw: float = CSGO_YAW) -> float:
-    """
-    Calculate sensitivity from x360.
-
-    Args:
-        x360: Mouse counts for 360 degree turn
-        m_yaw: Yaw rate (default 0.022 for CS2/CSGO)
-
-    Returns:
-        Sensitivity value
-    """
     if x360 <= 0:
         raise ValueError("x360 must be positive")
+    return 360.0 / (m_yaw * x360)
 
-    sensitivity = 360.0 / (m_yaw * x360)
-    return sensitivity
+
+def current_config_x360() -> int:
+    """Best-effort read of the x360 currently in config.py, for a sane
+    starting point in --live mode. Falls back to the sensitivity-1.0 value."""
+    try:
+        text = CONFIG_PATH.read_text(encoding="utf-8")
+        m = re.search(r"x360:\s*int\s*=\s*(\d+)", text)
+        if m:
+            return int(m.group(1))
+    except Exception:
+        pass
+    return int(round(BASE_X360))
+
+
+def write_config_x360(value: int) -> bool:
+    """Patch FOVConfig.x360 in config.py in place. Returns False (and prints
+    manual-paste instructions) if the expected line can't be found, e.g. the
+    field was renamed - never silently fails to apply a wrong edit."""
+    try:
+        text = CONFIG_PATH.read_text(encoding="utf-8")
+    except Exception as e:
+        print(f"Не вдалось прочитати {CONFIG_PATH}: {e}")
+        return False
+    new_text, n = re.subn(r"x360:\s*int\s*=\s*\d+", f"x360: int = {value}", text, count=1)
+    if n == 0:
+        print(f"Не знайшов рядок 'x360: int = ...' у {CONFIG_PATH} - встав вручну:")
+        print(f"    x360: int = {value}")
+        return False
+    CONFIG_PATH.write_text(new_text, encoding="utf-8")
+    print(f"Записано x360 = {value} у {CONFIG_PATH}")
+    return True
+
+
+# ---------------------------------------------------------------------------
+# --live: measure on THIS hardware using the bot's own mouse backend
+# ---------------------------------------------------------------------------
+
+def pick_mouse_backend():
+    available = list_mouse_controls()
+    for name in ("xtest_relative", "pynput", "pyautogui", "win32", "pydirectinput"):
+        if name in available:
+            return get_mouse_controls(name), name
+    raise RuntimeError(f"Немає доступного бекенду миші (знайдено: {available})")
+
+
+def _disable_keyboard_if_unusable():
+    """The `keyboard` package needs root to read raw /dev/input on Linux - it
+    fails lazily on first real use, not at import time. Probe it once and
+    fall back to plain terminal input() for the rest of the run."""
+    global keyboard
+    if keyboard is None:
+        return
+    try:
+        keyboard.is_pressed('shift')
+    except Exception as e:
+        print(
+            f"Примітка: пакету 'keyboard' потрібен root на Linux ({e}); "
+            "переходжу на введення чисел у цьому терміналі замість "
+            "CAPS LOCK / стрілок до кінця цього запуску."
+        )
+        keyboard = None
+
+
+def _wait_to_start():
+    if keyboard is not None:
+        print("Подивись на чітку точку в грі (кут стіни, постер), потім натисни CAPS LOCK щоб почати.")
+        try:
+            keyboard.wait(CAPS_LOCK_SCANCODE)
+        except KeyboardInterrupt:
+            return False
+        time.sleep(0.2)
+    else:
+        input("Подивись на чітку точку в грі, потім натисни Enter щоб почати...")
+    return True
+
+
+def _nudge_to_alignment(mouse, nudge_step: int) -> float:
+    """Let the user nudge the view back to the exact starting point with the
+    arrow keys (or typed numbers without root), returning the net raw-unit
+    correction applied. That correction IS the calibration error."""
+    if keyboard is None:
+        print(
+            "Підправ приціл назад до точної точки: введи число одиниць руху "
+            "миші (+вправо / -вліво) і натисни Enter щоб застосувати, "
+            "перевір у грі, повтори за потреби. Порожній рядок = вирівняно."
+        )
+        nudge_total = 0.0
+        while True:
+            raw = input("одиниць зсуву (порожньо = вирівняно): ").strip()
+            if raw == "":
+                break
+            try:
+                amount = float(raw)
+            except ValueError:
+                print("Це не число, спробуй ще раз.")
+                continue
+            mouse.move_relative(int(amount), 0)
+            nudge_total += amount
+        return nudge_total
+
+    print(f"Підправ приціл назад до точної точки: Ліво/Право = +-{nudge_step} одиниць, Enter = підтвердити")
+    nudge_total = 0
+    while True:
+        event = keyboard.read_event(suppress=False)
+        if event.event_type != "down":
+            continue
+        if event.name == "left":
+            mouse.move_relative(-nudge_step, 0)
+            nudge_total -= nudge_step
+        elif event.name == "right":
+            mouse.move_relative(nudge_step, 0)
+            nudge_total += nudge_step
+        elif event.name == "enter":
+            break
+    return float(nudge_total)
+
+
+def _send_turn(mouse, units: int) -> None:
+    """One full 360 turn as chunked relative moves (a single huge delta can
+    get dropped/clamped by some input paths)."""
+    remaining = abs(units)
+    sign = 1 if units >= 0 else -1
+    chunk = 200
+    while remaining > 0:
+        step = min(chunk, remaining)
+        mouse.move_relative(sign * step, 0)
+        remaining -= step
+        time.sleep(0.002)
+
+
+def live_calibrate(start_x360: int, rounds: int, nudge_step: int) -> int:
+    _disable_keyboard_if_unusable()
+    mouse, backend_name = pick_mouse_backend()
+    print(f"Використовую бекенд миші: {backend_name} (той самий, що аім/рух бота)")
+    print("Зараз перемкнись (alt-tab) у CS2.")
+    print()
+
+    x360 = start_x360
+    for i in range(1, rounds + 1):
+        print("=" * 60)
+        print(f"Раунд {i}/{rounds}: поточне x360 = {x360:.0f}")
+        print("=" * 60)
+        if not _wait_to_start():
+            print("Скасовано.")
+            break
+
+        _send_turn(mouse, int(round(x360)))
+        print("Оберт на 360° завершено.")
+        nudge_total = _nudge_to_alignment(mouse, nudge_step)
+
+        # A full turn SHOULD take exactly x360 raw units by definition - the
+        # nudge needed to get back to the exact start IS the error, so the
+        # corrected value is just what was actually sent.
+        actual = x360 + nudge_total
+        if actual <= 0:
+            print("Некоректний вимір (<=0), пропускаю цей раунд.")
+            continue
+        print(f"Скориговане x360 = {actual:.0f} (нудж {nudge_total:+.0f})")
+        x360 = actual
+
+        if abs(nudge_total) <= nudge_step:
+            print("Підправка в межах одного кроку - вважаю відкаліброваним.")
+            break
+
+    x360 = int(round(x360))
+    print()
+    print("=" * 60)
+    print(f"РЕЗУЛЬТАТ: x360 = {x360}")
+    print(f"(відповідна ефективна чутливість: {calculate_sensitivity(x360):.4f})")
+    print("=" * 60)
+    return x360
 
 
 def interactive_mode():
-    """Run interactive calculator."""
     print("=" * 60)
     print("x360 CALCULATOR FOR CS2/CSGO")
     print("=" * 60)
     print()
-    print("This calculates x360 from your in-game sensitivity.")
+    print("Це рахує x360 з формули (чутливість). Формула вважає залізо")
+    print("ідеальним - якщо хочеш виміряти реальне значення на СВОЄМУ")
+    print("залізі, запусти:  python tools/calibrate_x360.py --live")
     print()
-    print("How to find your sensitivity:")
-    print("  1. Open CS2 console (~)")
-    print("  2. Type: sensitivity")
-    print("  3. It will show your current value")
+    print("Де взяти свою чутливість: консоль CS2 (~) -> sensitivity")
     print()
 
     while True:
         try:
-            sens_input = input("Enter your sensitivity (or 'q' to quit): ").strip()
-
+            sens_input = input("Введи свою чутливість (або 'q' щоб вийти): ").strip()
             if sens_input.lower() == 'q':
                 break
-
             sensitivity = float(sens_input)
-
             if sensitivity <= 0:
-                print("Sensitivity must be a positive number!")
+                print("Чутливість має бути додатною!")
                 continue
-
             x360 = calculate_x360(sensitivity)
-
             print()
             print("=" * 60)
-            print(f"  Sensitivity: {sensitivity}")
+            print(f"  Чутливість: {sensitivity}")
             print(f"  >>> x360 = {x360} <<<")
             print("=" * 60)
             print()
-            print("Add this to your run.py:")
-            print(f"    X360 = {x360}")
+            if input("Записати це в config.py (FOVConfig.x360)? [y/N]: ").strip().lower().startswith("y"):
+                write_config_x360(x360)
             print()
-
-            # Show common sensitivity table
-            print("Reference table:")
-            print("-" * 30)
-            for s in [0.5, 1.0, 1.5, 2.0, 2.5, 3.0]:
-                x = calculate_x360(s)
-                marker = " <-- YOU" if abs(s - sensitivity) < 0.01 else ""
-                print(f"  sens {s:>4.1f}  →  x360 = {x:>5}{marker}")
-            print()
-
         except ValueError:
-            print("Please enter a valid number!")
+            print("Введи коректне число!")
             continue
 
 
-def test_x360(x360_value: int):
-    """Test an x360 value by moving the mouse."""
-    if keyboard is None:
-        print("ERROR: keyboard module required for testing.")
-        print("Install with: pip install keyboard")
-        return
-
-    try:
-        import win32api
-        import win32con
-    except ImportError:
-        print("ERROR: pywin32 required for testing.")
-        print("Install with: pip install pywin32")
-        return
-
-    print("=" * 60)
-    print(f"TESTING x360 = {x360_value}")
-    print("=" * 60)
-    print()
-    print("This will move your mouse by exactly x360 units.")
-    print("In-game, you should rotate exactly 360 degrees.")
-    print()
-    print("Instructions:")
-    print("  1. Alt-Tab into CS2")
-    print("  2. Look at a reference point (wall corner, etc)")
-    print("  3. Press CAPS LOCK")
-    print("  4. You should end up looking at the same point")
-    print()
-    print("Press CAPS LOCK to start (or Ctrl+C to cancel)...")
-
-    try:
-        keyboard.wait(58)
-    except KeyboardInterrupt:
-        print("\nCancelled.")
-        return
-
-    time.sleep(0.2)  # Brief delay
-
-    print("Moving mouse...")
-
-    # Move in small increments for smoothness
-    chunk_size = 100
-    num_chunks = x360_value // chunk_size
-    remainder = x360_value % chunk_size
-
-    for _ in range(num_chunks):
-        win32api.mouse_event(win32con.MOUSEEVENTF_MOVE, chunk_size, 0, 0, 0)
-        time.sleep(0.002)
-
-    if remainder:
-        win32api.mouse_event(win32con.MOUSEEVENTF_MOVE, remainder, 0, 0, 0)
-
-    print("Done!")
-    print()
-    print("Results:")
-    print("  - Rotated LESS than 360°?  → Your x360 is too LOW")
-    print("  - Rotated MORE than 360°?  → Your x360 is too HIGH")
-    print("  - Rotated exactly 360°?    → Perfect!")
-    print()
-
-    # Show what sensitivity this corresponds to
-    sens = calculate_sensitivity(x360_value)
-    print(f"This x360 corresponds to sensitivity {sens:.3f}")
-
-
-def main():
-    """Main entry point."""
+def main() -> int:
     parser = argparse.ArgumentParser(
-        description="x360 Calculator for CS2/CSGO",
+        description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  python calibrate_x360.py                     # Interactive mode
-  python calibrate_x360.py -s 1.5              # Calculate for sensitivity 1.5
-  python calibrate_x360.py --test 16364        # Test x360 value in-game
-
-Common values:
-  Sensitivity 1.0  →  x360 = 16364
-  Sensitivity 2.0  →  x360 = 8182
-  Sensitivity 3.0  →  x360 = 5455
-        """
     )
-
-    parser.add_argument(
-        "-s", "--sensitivity",
-        type=float,
-        metavar="VALUE",
-        help="Calculate x360 for this sensitivity",
-    )
-
-    parser.add_argument(
-        "--test",
-        type=int,
-        metavar="X360",
-        help="Test an x360 value by moving the mouse in-game",
-    )
-
-    parser.add_argument(
-        "--m_yaw",
-        type=float,
-        default=CSGO_YAW,
-        help=f"Custom m_yaw value (default: {CSGO_YAW})",
-    )
-
+    parser.add_argument("-s", "--sensitivity", type=float, metavar="VALUE",
+                         help="Порахувати x360 для цієї чутливості (формула, без вимірювання)")
+    parser.add_argument("--live", action="store_true",
+                         help="Виміряти x360 наживо на цьому залізі (реальний бекенд миші бота)")
+    parser.add_argument("--rounds", type=int, default=3,
+                         help="Максимум раундів вимірювання для --live (деф. 3; зупиняється раніше, якщо збіглось)")
+    parser.add_argument("--nudge-step", type=int, default=2,
+                         help="Одиниць миші на одне натискання стрілки (тільки в режимі keyboard/root)")
+    parser.add_argument("--apply", action="store_true",
+                         help="Після --live одразу записати результат у config.py без питання")
+    parser.add_argument("--m_yaw", type=float, default=CSGO_YAW)
     args = parser.parse_args()
 
-    if args.test:
-        test_x360(args.test)
+    if args.live:
+        start = calculate_x360(args.sensitivity, args.m_yaw) if args.sensitivity else current_config_x360()
+        result = live_calibrate(start, rounds=args.rounds, nudge_step=args.nudge_step)
+        if args.apply:
+            write_config_x360(result)
+        elif input("Записати це в config.py (FOVConfig.x360)? [y/N]: ").strip().lower().startswith("y"):
+            write_config_x360(result)
+        else:
+            print(f"Встав вручну в config.py:\n    x360: int = {result}")
     elif args.sensitivity:
         x360 = calculate_x360(args.sensitivity, args.m_yaw)
-        print(f"Sensitivity {args.sensitivity} → x360 = {x360}")
-        print()
-        print("Add to run.py:")
-        print(f"    X360 = {x360}")
+        print(f"Чутливість {args.sensitivity} -> x360 = {x360}")
+        if input("Записати це в config.py (FOVConfig.x360)? [y/N]: ").strip().lower().startswith("y"):
+            write_config_x360(x360)
     else:
         interactive_mode()
 
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
