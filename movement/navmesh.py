@@ -15,6 +15,7 @@ multi-hop route to the goal".
 
 import heapq
 import json
+import random
 from math import hypot
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -90,6 +91,41 @@ class NavMesh:
             j = min(range(len(pts)), key=lambda k: (pts[k][0]-lx)**2 + (pts[k][1]-ly)**2)
             tour.append(pts.pop(j))
         return tour
+
+    def random_goal(self, cur: Optional[Tuple[float, float]] = None,
+                    last: Optional[Tuple[float, float]] = None,
+                    min_sep: float = 0.18) -> Optional[Tuple[float, float]]:
+        """Pick a RANDOM reachable walkable area (from the main connected
+        component) as the next patrol goal - so the route varies every time
+        instead of tracing the same fixed loop (the old ping-pong tour only
+        ever visited a handful of points).
+
+        Areas closer than `min_sep` (radar-local) to `cur` or `last` are
+        avoided, so it doesn't pick a spot right under our feet or immediately
+        double back on the goal we just came from. If nothing clears that bar
+        (tight mesh / small component) the filter is relaxed so we always
+        return *some* reachable goal rather than None."""
+        comp = self._main_component()
+        if not comp:
+            return None
+
+        def far_enough(i: int) -> bool:
+            x, y = self.areas[i]
+            if cur is not None and hypot(x - cur[0], y - cur[1]) < min_sep:
+                return False
+            if last is not None and hypot(x - last[0], y - last[1]) < min_sep:
+                return False
+            return True
+
+        candidates = [i for i in comp if far_enough(i)]
+        if not candidates:                       # relax: drop the `last` guard
+            candidates = [i for i in comp
+                          if cur is None
+                          or hypot(self.areas[i][0] - cur[0],
+                                   self.areas[i][1] - cur[1]) >= min_sep]
+        if not candidates:                       # still nothing -> any area
+            candidates = comp
+        return self.areas[random.choice(candidates)]
 
     def nearest_area(self, point: Tuple[float, float]) -> Optional[int]:
         if not self.areas:

@@ -197,3 +197,5 @@ runs/
 
 # Waypoint-graph calibration dumps (from the record-waypoint hotkey)
 movement/maps/*_recorded.txt
+# Learned map signatures (per-user HUD/resolution)
+movement/navdata/radar_sigs/

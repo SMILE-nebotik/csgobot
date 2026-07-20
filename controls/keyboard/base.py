@@ -31,3 +31,16 @@ class BaseKeyboardControls(ABC):
         self.press(key)
         time.sleep(max(0.0, hold_ms) / 1000.0)
         self.release(key)
+
+    def type_text(self, text: str, char_delay_ms: float = 12.0) -> None:
+        """Type a literal string (used to send console commands). Default
+        best-effort implementation taps each character by name; backends that
+        can handle shifted symbols (e.g. '_') should override this."""
+        import time
+        for ch in text:
+            key = "space" if ch == " " else ch
+            try:
+                self.tap(key)
+            except Exception:
+                pass
+            time.sleep(max(0.0, char_delay_ms) / 1000.0)

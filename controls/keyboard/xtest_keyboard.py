@@ -66,3 +66,28 @@ class XTestKeyboardControls(BaseKeyboardControls):
     def release(self, key: str) -> None:
         xtest.fake_input(self._display, X.KeyRelease, self._keycode(key))
         self._display.sync()
+
+    def type_text(self, text: str, char_delay_ms: float = 12.0) -> None:
+        """Type a literal string, handling shifted characters (uppercase, '_',
+        ':' ...). For each character we use its Latin-1 codepoint as the X
+        keysym, find the physical key that produces it, and check whether that
+        key yields the char at its base (unshifted) level - if not, we hold
+        Shift. This covers everything a console command needs (letters, digits,
+        space, '_', ';', '.', '-', '/') without a hand-maintained table."""
+        import time
+        shift_kc = self._keycode("shift")
+        for ch in text:
+            ks = ord(ch)
+            kc = self._display.keysym_to_keycode(ks)
+            if kc == 0:
+                continue
+            base = self._display.keycode_to_keysym(kc, 0)  # unshifted level
+            need_shift = (base != ks)
+            if need_shift:
+                xtest.fake_input(self._display, X.KeyPress, shift_kc)
+            xtest.fake_input(self._display, X.KeyPress, kc)
+            xtest.fake_input(self._display, X.KeyRelease, kc)
+            if need_shift:
+                xtest.fake_input(self._display, X.KeyRelease, shift_kc)
+            self._display.sync()
+            time.sleep(max(0.0, char_delay_ms) / 1000.0)

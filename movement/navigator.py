@@ -63,6 +63,7 @@ class MapNavigator:
         self._nav_patrol: List[Tuple[float, float]] = []
         self._patrol_i = 0
         self._patrol_dir = 1
+        self._last_goal_pt: Optional[Tuple[float, float]] = None  # for random_goal
         if self.navmesh is not None:
             from .missions import PatrolMission
             if isinstance(self.mission, PatrolMission):
@@ -79,6 +80,7 @@ class MapNavigator:
         self._vel = (0.0, 0.0)               # EMA-smoothed radar velocity
         self._stuck_frames = 0
         self._recover_frames = 0
+        self._recover_side = "d"             # alternates each recovery episode
         self._last_stuck_pos: Optional[Tuple[float, float]] = None
         self._facing_ema: Optional[float] = None  # smoothed facing angle
         self._turning = False                # turn-in-place hysteresis state
@@ -160,6 +162,7 @@ class MapNavigator:
         self._stuck_frames = 0
         self._recover_frames = 0
         self._last_stuck_pos = None
+        self._last_goal_pt = None
 
     def _smooth_facing(self, facing: Optional[float]) -> Optional[float]:
         """Damp the (jumpy) cone-read facing: EMA on the angle, and reject
@@ -183,19 +186,29 @@ class MapNavigator:
         if self._cur_point() is not None:
             return
 
-        # Navmesh patrol: goals are spread-out real walkable areas from the
-        # mesh (correct positions), ping-ponged into laps in both directions.
+        # Navmesh patrol: goals are real walkable areas from the mesh.
         if self._nav_patrol:
-            goal_pt = self._nav_patrol[self._patrol_i]
-            self._goal_name = f"area {self._patrol_i + 1}/{len(self._nav_patrol)}"
-            n = len(self._nav_patrol)
-            self._patrol_i += self._patrol_dir
-            if self._patrol_i >= n:
-                self._patrol_dir = -1
-                self._patrol_i = n - 2 if n >= 2 else 0
-            elif self._patrol_i < 0:
-                self._patrol_dir = 1
-                self._patrol_i = 1 if n >= 2 else 0
+            if getattr(self.cfg, "patrol_random", False) and self.navmesh is not None:
+                # Random reachable goal each time -> the route actually varies
+                # instead of tracing the same fixed loop (the old ping-pong
+                # tour only ever visited a handful of the sampled points).
+                goal_pt = (self.navmesh.random_goal(pos, self._last_goal_pt)
+                           or self._nav_patrol[self._patrol_i])
+                self._goal_name = "area (random)"
+            else:
+                # Deterministic ping-pong over the sampled patrol points
+                # (fallback when patrol_random is off).
+                goal_pt = self._nav_patrol[self._patrol_i]
+                self._goal_name = f"area {self._patrol_i + 1}/{len(self._nav_patrol)}"
+                n = len(self._nav_patrol)
+                self._patrol_i += self._patrol_dir
+                if self._patrol_i >= n:
+                    self._patrol_dir = -1
+                    self._patrol_i = n - 2 if n >= 2 else 0
+                elif self._patrol_i < 0:
+                    self._patrol_dir = 1
+                    self._patrol_i = 1 if n >= 2 else 0
+            self._last_goal_pt = goal_pt
             self._route = self.navmesh.path_points(pos, goal_pt) or [goal_pt]
             self._route_i = 0
             return
@@ -262,6 +275,12 @@ class MapNavigator:
             self._stuck_frames = 0
             self._last_stuck_pos = pos
 
+    def _reset_stuck(self, pos):
+        """Clear the stall counter (used whenever we're deliberately not walking
+        forward - turning in place / kickstart - so those don't look 'stuck')."""
+        self._stuck_frames = 0
+        self._last_stuck_pos = pos
+
     # ---- main ----
     def update(self, pos: Tuple[float, float], now: float,
                facing_deg: Optional[float] = None) -> NavCommand:
@@ -292,16 +311,22 @@ class MapNavigator:
         if self.cfg.walk:
             base_keys.add("shift")
 
-        # Stuck recovery: hard turn + strafe for a few frames to peel off geometry.
-        self._detect_stuck(pos)
-        if self._recover_frames > 0 or self._stuck_frames >= self.cfg.stuck_frames:
-            if self._stuck_frames >= self.cfg.stuck_frames and self._recover_frames == 0:
-                self._recover_frames = self.cfg.recover_frames
-                self._stuck_frames = 0
+        def _recover_cmd():
+            """JUMP + strafe (alternating side) + a gentle turn to peel off
+            geometry. A jump frees the bot most of the time; the half-max turn
+            shimmies off the wall instead of spinning."""
+            keys = base_keys | {self._recover_side}
+            if getattr(self.cfg, "recover_jump", True):
+                keys.add("space")
+            return NavCommand(
+                keys=keys,
+                yaw=self._smooth_yaw(self.cfg.turn_sign * self.cfg.max_turn_per_frame // 2),
+                state="recover")
+
+        # Already peeling off from a detected stall -> keep going a few frames.
+        if self._recover_frames > 0:
             self._recover_frames -= 1
-            return NavCommand(keys=base_keys | {"d"},
-                              yaw=self._smooth_yaw(self.cfg.turn_sign * self.cfg.max_turn_per_frame),
-                              state="recover")
+            return _recover_cmd()
 
         # Prefer true facing (from the FOV cone, smoothed); fall back to motion.
         heading = self._smooth_facing(facing_deg)
@@ -309,8 +334,9 @@ class MapNavigator:
         if heading is None:
             speed = hypot(vel[0], vel[1])
             if speed < self.cfg.heading_min_speed:
-                # No facing AND not moving - kickstart forward until either the
-                # cone becomes readable or the blip starts moving.
+                # No facing AND not moving - kickstart forward. Standing here
+                # is NOT being stuck, so don't let it accrue a false jump.
+                self._reset_stuck(pos)
                 return NavCommand(keys=base_keys, yaw=self._smooth_yaw(0), state="kickstart")
             heading = _angle_deg(vel[0], vel[1])
             state = "navigate(vel)"
@@ -318,14 +344,25 @@ class MapNavigator:
         yaw, err = self._steer(pos, heading)
         yaw = self._smooth_yaw(yaw)   # ease turns so the view doesn't snap/jerk
         # Turn IN PLACE (release W) when the target is well off to the side,
-        # with HYSTERESIS so the walk/turn decision doesn't flicker (which was
-        # a source of the forward-back jerk): enter turning above the
-        # threshold, only resume walking once well below it.
+        # with HYSTERESIS so the walk/turn decision doesn't flicker.
         if self._turning:
             if err < self.cfg.turn_in_place_deg - self.cfg.turn_hysteresis_deg:
                 self._turning = False
         elif err > self.cfg.turn_in_place_deg:
             self._turning = True
         if self._turning:
+            # Standing still to rotate is NOT being stuck - reset the stall
+            # counter so a jump never fires just because we paused to turn.
+            self._reset_stuck(pos)
             return NavCommand(keys=set(), yaw=yaw, state="turn")
+
+        # Actually walking forward: only NOW judge "stuck". A genuine stall
+        # (not moving while holding W for stuck_frames) starts a jump recovery -
+        # so the jump only fires when the bot is really wedged, not on a timer.
+        self._detect_stuck(pos)
+        if self._stuck_frames >= self.cfg.stuck_frames:
+            self._recover_frames = self.cfg.recover_frames
+            self._stuck_frames = 0
+            self._recover_side = "a" if self._recover_side == "d" else "d"
+            return _recover_cmd()
         return NavCommand(keys=base_keys, yaw=yaw, state=state)

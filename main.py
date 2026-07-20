@@ -136,6 +136,9 @@ class CS2Bot:
             "ammo_clip": -1,
             "ammo_reserve": -1,
             "weapon_reloading": False,
+            # From GSI player_id/map: exact "am I in a match" + current map.
+            "gsi_activity": None,   # "playing" | "menu" | "textinput" | None
+            "gsi_map": None,        # e.g. "de_dust2", or None outside a match
             "health": None,        # from GSI; drives the damage-scan reaction
             "nav_scan": False,     # bot is sweeping to find an unseen attacker
             # Whether RecoilManager has a loaded spray pattern for the
@@ -154,6 +157,12 @@ class CS2Bot:
             # Audio-orientation foundation (audio/capture.py, opt-in).
             "audio_bearing": None,  # -1 left .. +1 right, or None if too quiet
             "audio_level": 0.0,
+            # Auto map detection (movement/map_detector.py).
+            "current_map": config.movement.map_name,  # active navdata map
+            "detected_map": None,   # last radar match (or None = unknown)
+            "in_match": False,      # player marker visible on radar = in a game
+            "learn_map": False,     # hotkey request: save current radar as sig
+            "launching": False,     # auto-launch in progress / armed
         })
 
         # Waypoint-record cursor (record-waypoint hotkey walks node names).
@@ -183,6 +192,14 @@ class CS2Bot:
         keyboard.add_hotkey(
             self.config.hotkeys.record_waypoint,
             self._record_waypoint,
+        )
+        keyboard.add_hotkey(
+            self.config.hotkeys.learn_map,
+            self._learn_map,
+        )
+        keyboard.add_hotkey(
+            self.config.hotkeys.record_click,
+            self._record_click,
         )
         keyboard.add_hotkey(
             self.config.hotkeys.exit,
@@ -294,6 +311,39 @@ class CS2Bot:
             logger.info(f"Recorded '{name}' [{lx:.4f}, {ly:.4f}] -> {path}  |  next: {nxt}")
         except Exception as e:
             logger.error(f"Record waypoint failed: {e}")
+
+    def _learn_map(self) -> None:
+        """Request the detection process to save the current radar crop as the
+        signature for the active map (so it's auto-recognised next time). The
+        actual save happens in detection_process, which has the live frame."""
+        self.shared_state["learn_map"] = True
+        logger.info(f"Learn-map requested for '{self.shared_state.get('current_map')}' "
+                    f"(saving current radar as its signature)")
+
+    def _record_click(self) -> None:
+        """Record the current mouse position as a launch-flow click point
+        (fraction of the game window) into launch_clicks_file. Hover each menu
+        button (Play ▶ Practice ▶ mode ▶ map ▶ GO) and press this hotkey in
+        order; the auto-launcher replays them."""
+        try:
+            from pynput.mouse import Controller
+            x, y = Controller().position
+        except Exception as e:
+            logger.error(f"Record click failed (no pynput?): {e}")
+            return
+        gw = self.config.game_window_region
+        if gw.width <= 0 or gw.height <= 0:
+            return
+        fx = (x - gw.left) / gw.width
+        fy = (y - gw.top) / gw.height
+        path = self.config.movement.launch_clicks_file
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(f"{fx:.4f}, {fy:.4f}  # launch click\n")
+            logger.info(f"Recorded launch click ({fx:.4f}, {fy:.4f}) -> {path}")
+        except Exception as e:
+            logger.error(f"Record click write failed: {e}")
 
     def _shutdown(self, *args) -> None:
         """Signal shutdown."""
@@ -542,6 +592,9 @@ def detection_process(
             cone_s_max=config.minimap.cone_s_max,
             cone_v_min=config.minimap.cone_v_min,
             cone_min_px=config.minimap.cone_min_px,
+            facing_smooth=config.minimap.facing_smooth,
+            facing_flip_reject_deg=config.minimap.facing_flip_reject_deg,
+            track_max_jump_frac=config.minimap.track_max_jump_frac,
         )
 
     # Constant translation from capture_region-local coordinates to
@@ -602,6 +655,11 @@ def detection_process(
         stop_event.set()
         return
 
+    # Human-like wrapper for NON-COMBAT camera turns (navigation + damage-scan
+    # sweep). Aim uses the raw `mouse` (accuracy-critical); nav/scan use this.
+    from utils.human_mouse import HumanMouse
+    human_mouse = HumanMouse(mouse, enabled=config.movement.humanize_mouse)
+
     # Keyboard control for auto-reload (and, later, movement). Optional: if
     # it can't init (no X display / missing Xlib), auto-reload just stays off
     # instead of taking the bot down.
@@ -617,49 +675,59 @@ def detection_process(
     last_reload_time = 0.0
 
     # Damage-scan state: sweep the view to find an unseen attacker on a GSI
-    # health drop (see AimConfig.damage_scan).
+    # health drop (see AimConfig.damage_scan). The per-frame yaw is derived
+    # from the sensitivity so the whole sweep lands ~turn_degrees.
     prev_health = None
     scan_frames_left = 0
+    scan_settle_left = 0
     last_scan_time = 0.0
+    _ds = config.aim.damage_scan
+    scan_yaw_per_frame = int(
+        _ds.turn_degrees / 360.0 * config.fov.x360 / max(1, _ds.turn_frames)
+    ) * _ds.direction
     # Engage grace: keep aim in full control of the mouse for a few frames
     # after a target blinks out, so movement can't steal the camera mid-fight.
     engage_grace_left = 0
 
     # Map navigation (movement/ package). Needs both a keyboard backend (WASD)
     # and config.movement.enabled; otherwise stays off and the aimbot behaves
-    # exactly as before.
+    # exactly as before. Wrapped in a builder so the auto map detector can
+    # rebuild it for a different map at runtime.
+    def build_navigator(map_name: str):
+        from movement import WaypointGraph, MapNavigator, build_mission
+        graph_path = os.path.join(config.movement.maps_dir, f"{map_name}.json")
+        graph = WaypointGraph.from_json(graph_path)
+        # Wall-aware navmesh (optional). map_name is like "dust2"; the navmesh
+        # file uses the full "de_dust2" name.
+        navmesh = None
+        if config.movement.source == "navmesh":
+            from movement.navmesh import NavMesh
+            nm_name = map_name
+            if not nm_name.startswith(("de_", "cs_", "ar_")):
+                nm_name = "de_" + nm_name
+            nm_path = os.path.join(config.movement.navdata_dir, f"{nm_name}_navmesh.json")
+            if os.path.exists(nm_path):
+                navmesh = NavMesh.from_json(nm_path)
+            else:
+                logger.warning(f"navmesh source set but {nm_path} missing - "
+                               f"run tools/extract_nav.py --map {nm_name}; "
+                               f"falling back to waypoint graph.")
+        nav = MapNavigator(
+            graph, build_mission(config.movement.mission), fov_mouse,
+            config.movement, navmesh=navmesh)
+        logger.info(
+            f"Navigator built: map={map_name}, mission={config.movement.mission}, "
+            f"source={'navmesh(%d areas)' % len(navmesh) if navmesh else 'waypoints'}")
+        return nav
+
     navigator = None
+    current_map = config.movement.map_name
     held_keys: set = set()
     was_navigating = False
     last_move_keys: set = set()
     if config.movement.enabled and keyboard_ctl is not None and minimap_reader is not None:
         try:
-            from movement import WaypointGraph, MapNavigator, build_mission
-            graph_path = os.path.join(
-                config.movement.maps_dir, f"{config.movement.map_name}.json")
-            graph = WaypointGraph.from_json(graph_path)
-            # Wall-aware navmesh (optional). map_name is like "dust2"; the
-            # navmesh file uses the full "de_dust2" name.
-            navmesh = None
-            if config.movement.source == "navmesh":
-                from movement.navmesh import NavMesh
-                nm_name = config.movement.map_name
-                if not nm_name.startswith(("de_", "cs_", "ar_")):
-                    nm_name = "de_" + nm_name
-                nm_path = os.path.join(config.movement.navdata_dir, f"{nm_name}_navmesh.json")
-                if os.path.exists(nm_path):
-                    navmesh = NavMesh.from_json(nm_path)
-                else:
-                    logger.warning(f"navmesh source set but {nm_path} missing - "
-                                   f"run tools/extract_nav.py --map {nm_name}; "
-                                   f"falling back to waypoint graph.")
-            navigator = MapNavigator(
-                graph, build_mission(config.movement.mission), fov_mouse,
-                config.movement, navmesh=navmesh)
-            logger.info(
-                f"Movement enabled: map={config.movement.map_name}, "
-                f"mission={config.movement.mission}, "
-                f"source={'navmesh(%d areas)' % len(navmesh) if navmesh else 'waypoints'}")
+            navigator = build_navigator(current_map)
         except Exception as e:
             logger.error(f"Movement init failed (movement disabled): {e}")
             navigator = None
@@ -668,6 +736,94 @@ def detection_process(
     elif config.movement.enabled:  # minimap_reader is None
         logger.warning("config.movement.enabled=True but config.minimap.enabled=False - "
                        "movement needs the minimap for position; movement off.")
+
+    # Auto map detection (movement/map_detector.py): recognise the map from the
+    # radar and switch navdata; auto-launch a bots match when it stays unknown.
+    map_detector = None
+    cand_map = None                 # map currently accumulating stability
+    cand_frames = 0
+    last_match_time = 0.0           # perf_counter we last had an "in a match" signal
+    last_launch_time = -1e9         # allow the very first auto-launch immediately
+
+    def _strip_map_prefix(name):
+        for pre in ("de_", "cs_", "ar_"):
+            if name and name.startswith(pre):
+                return name[len(pre):]
+        return name
+    if config.movement.enabled and minimap_reader is not None and config.movement.auto_map:
+        from movement.map_detector import MapDetector
+        map_detector = MapDetector(config.movement.map_sig_dir,
+                                   navdata_dir=config.movement.navdata_dir,
+                                   source=config.movement.auto_map_source,
+                                   min_score=config.movement.auto_map_min_score)
+        logger.info(f"Auto-map on (source={config.movement.auto_map_source}): "
+                    f"{len(map_detector._sigs)} map signature(s) loaded "
+                    f"[{', '.join(sorted(map_detector._sigs)) or 'none'}]")
+
+    def _load_launch_clicks():
+        """(x_frac, y_frac) click points: the recorded file overrides the
+        config list if present (so ctrl+k-recorded points win)."""
+        path = config.movement.launch_clicks_file
+        pts = []
+        if os.path.exists(path):
+            try:
+                for line in open(path, encoding="utf-8"):
+                    line = line.split("#", 1)[0].strip()
+                    if not line:
+                        continue
+                    a, b = line.replace(",", " ").split()[:2]
+                    pts.append((float(a), float(b)))
+            except Exception as e:
+                logger.warning(f"launch_clicks_file parse failed: {e}")
+        return pts or list(config.movement.launch_clicks)
+
+    def _launch_by_clicks():
+        """Drive the menu with real mouse clicks (Play ▶ Practice ▶ mode ▶
+        GO). Uses absolute cursor positioning (works in the menu, unlike the
+        in-game raw-input path). Screen frac -> absolute via the game window."""
+        clicks = _load_launch_clicks()
+        if not clicks:
+            logger.warning("auto-launch(click): no click points - hover each "
+                           "menu button in-game and press ctrl+k to record them.")
+            return
+        gw = config.game_window_region
+        logger.info(f"Map unknown - auto-launching via {len(clicks)} menu clicks")
+        for fx, fy in clicks:
+            x = int(gw.left + fx * gw.width)
+            y = int(gw.top + fy * gw.height)
+            try:
+                mouse.move(x, y)
+                time.sleep(0.15)
+                mouse.press("left")
+                time.sleep(0.05)
+                mouse.release("left")
+            except Exception as e:
+                logger.error(f"launch click ({x},{y}) failed: {e}")
+                return
+            time.sleep(config.movement.launch_click_delay_s)
+
+    def _launch_by_console():
+        if keyboard_ctl is None:
+            return
+        logger.info(f"Map unknown - auto-launching (console): "
+                    f"{config.movement.practice_commands}")
+        keyboard_ctl.tap(config.movement.console_key)
+        time.sleep(0.2)
+        for line in config.movement.practice_commands:
+            keyboard_ctl.type_text(line)
+            keyboard_ctl.tap("enter")
+            time.sleep(0.1)
+        keyboard_ctl.tap(config.movement.console_key)
+
+    def _launch_practice():
+        """Auto-start a bots match when the map is unknown (click the menu, or
+        run the console cfg - MovementConfig.launch_method)."""
+        if held_keys:
+            _release_all_keys(keyboard_ctl, held_keys)
+        if config.movement.launch_method == "console":
+            _launch_by_console()
+        else:
+            _launch_by_clicks()
 
     frame_buf = SharedFrameBuffer(frame_handle)
     fps = FPSCounter()
@@ -967,11 +1123,25 @@ def detection_process(
         # heading from motion, which moved erratically).
         minimap_pos = None
         facing_deg = None
+        radar_crop = None
         if minimap_reader is not None:
             minimap_pos = minimap_reader.read(img)
             facing_deg = minimap_reader.read_facing(img, minimap_pos)
             state_writes["minimap_pos"] = minimap_pos
             state_writes["facing_deg"] = facing_deg
+            h_mm, w_mm = img.shape[:2]
+            rx0, ry0, rx1, ry1 = minimap_reader.rect_pixels(w_mm, h_mm)
+            if rx1 > rx0 and ry1 > ry0:
+                radar_crop = img[ry0:ry1, rx0:rx1]
+
+        # --- Learn-map hotkey: save the current radar as this map's signature ---
+        if state.get("learn_map") and map_detector is not None and radar_crop is not None:
+            try:
+                p = map_detector.save_signature(current_map, radar_crop)
+                logger.info(f"Learned map signature for '{current_map}' -> {p}")
+            except Exception as e:
+                logger.error(f"Learn-map failed: {e}")
+            state_writes["learn_map"] = False
 
         # --- Damage scan: shot from an unseen angle -> sweep to find them ---
         # On a GSI health drop while the bot is active with NO enemy on screen,
@@ -987,6 +1157,75 @@ def detection_process(
         elif engage_grace_left > 0:
             engage_grace_left -= 1
         engaging = activated.is_set() and (target is not None or engage_grace_left > 0)
+
+        # --- "In a match?" + which map + auto-launch ---
+        # Signal priority:
+        #   1. GSI (exact, from the game itself): player.activity says
+        #      "playing" vs "menu", and map.name gives the exact map. This is
+        #      the reliable answer - no guessing from the radar image (which
+        #      false-positived "in a match" in the menu). Needs the GSI cfg
+        #      with "map"/"player_id" (both in gamestate_integration_cs2bot.cfg).
+        #   2. Fallback (no GSI): match the radar to a navmesh silhouette.
+        #   3. Neither available: assume in a match (don't block movement).
+        now_m = time.perf_counter()
+        gsi_activity = state.get("gsi_activity")
+        gsi_map = state.get("gsi_map")
+        det_map, det_score = None, 0.0
+        if state.get("gsi_alive") and gsi_activity is not None:
+            in_match_raw = (gsi_activity == "playing")
+            if gsi_map:
+                det_map = _strip_map_prefix(gsi_map)
+        elif map_detector is not None and radar_crop is not None:
+            det_map, det_score = map_detector.detect(radar_crop)
+            in_match_raw = det_map is not None
+        else:
+            in_match_raw = True
+        # Sticky so a one-frame signal dropout doesn't flip us to "menu"
+        # (stopping movement / arming a false launch).
+        if in_match_raw:
+            last_match_time = now_m
+        secs_since_match = now_m - last_match_time
+        in_match = secs_since_match < config.movement.cone_sticky_s
+        state_writes["in_match"] = in_match
+        state_writes["detected_map"] = det_map if in_match_raw else None
+
+        if config.movement.auto_map and movement_activated.is_set():
+            if not in_match:
+                # Menu / not in a game -> auto-launch a bots match.
+                cand_map, cand_frames = None, 0
+                if (config.movement.auto_launch and not engaging
+                        and secs_since_match >= config.movement.unknown_secs
+                        and now_m - last_launch_time >= config.movement.relaunch_cooldown_s):
+                    state_writes["launching"] = True
+                    shared_state.update(state_writes)   # show it before we block
+                    _launch_practice()
+                    last_launch_time = now_m
+                    state_writes["launching"] = False
+            else:
+                state_writes["launching"] = False
+                # In a game: switch navdata to the recognised map once it's
+                # stable AND we actually have navdata for it (skip maps we
+                # don't ship a graph for, e.g. Office/Italy).
+                if (det_map is not None and navigator is not None
+                        and det_map != current_map):
+                    if det_map == cand_map:
+                        cand_frames += 1
+                    else:
+                        cand_map, cand_frames = det_map, 1
+                    have_nav = os.path.exists(os.path.join(
+                        config.movement.maps_dir, f"{det_map}.json"))
+                    if (have_nav
+                            and cand_frames >= config.movement.auto_map_stable_frames):
+                        try:
+                            navigator = build_navigator(det_map)
+                            if held_keys:
+                                _release_all_keys(keyboard_ctl, held_keys)
+                            current_map = det_map
+                            state_writes["current_map"] = det_map
+                            logger.info(f"Auto-switched map -> {det_map}")
+                        except Exception as e:
+                            logger.error(f"Auto map switch to {det_map} failed: {e}")
+                        cand_frames = 0
 
         hp = state.get("health")
 
@@ -1006,21 +1245,35 @@ def detection_process(
             now_s = time.perf_counter()
             if (activated.is_set() and not engaging and hp is not None
                     and prev_health is not None
-                    and 0 < hp < prev_health and scan_frames_left == 0
+                    and 0 < hp < prev_health
+                    and scan_frames_left == 0 and scan_settle_left == 0
                     and now_s - last_scan_time >= config.aim.damage_scan.cooldown_s):
-                scan_frames_left = config.aim.damage_scan.frames
+                scan_frames_left = config.aim.damage_scan.turn_frames
                 last_scan_time = now_s
-                logger.info(f"Damage {prev_health}->{hp}, no enemy visible - scanning")
+                logger.info(f"Damage {prev_health}->{hp}, no enemy visible - "
+                            f"turning {config.aim.damage_scan.turn_degrees:.0f} to look")
         if hp is not None:
             prev_health = hp
+        # Turn phase: spin ~turn_degrees over turn_frames (humanized). Aborts
+        # instantly if a target appears (aim already engaged it this frame).
         if scan_frames_left > 0:
             if engaging or not activated.is_set():
                 scan_frames_left = 0        # found them / disengaged
+                scan_settle_left = 0
             else:
-                mouse.move_relative(
-                    int(config.aim.damage_scan.yaw_per_frame
-                        * config.aim.damage_scan.direction), 0)
+                human_mouse.move_relative(scan_yaw_per_frame, 0)
                 scan_frames_left -= 1
+                scanning = True
+                if scan_frames_left == 0:   # turn done -> settle and look
+                    scan_settle_left = config.aim.damage_scan.settle_frames
+        # Settle phase: hold still (no mouse, movement stays yielded) so the
+        # detector can lock the revealed enemy before walking resumes - this is
+        # what stops the scan<->navigate tug-of-war.
+        elif scan_settle_left > 0:
+            if engaging or not activated.is_set():
+                scan_settle_left = 0
+            else:
+                scan_settle_left -= 1
                 scanning = True
         state_writes["nav_scan"] = scanning
 
@@ -1041,7 +1294,7 @@ def detection_process(
             # engaging (with grace) computed above - aim owns the mouse then.
             move_on = movement_activated.is_set()
 
-            if not move_on or engaging or scanning or radar_pos is None:
+            if not move_on or engaging or scanning or radar_pos is None or not in_match:
                 if held_keys:
                     if engaging and was_navigating and config.movement.counter_strafe:
                         _counter_strafe(keyboard_ctl, last_move_keys,
@@ -1049,12 +1302,13 @@ def detection_process(
                     _release_all_keys(keyboard_ctl, held_keys)
                 navigator.stop()
                 was_navigating = False
-                nav_state = "engage" if engaging else ("scan" if scanning else "idle")
+                nav_state = ("engage" if engaging else ("scan" if scanning
+                             else ("menu" if not in_match else "idle")))
             else:
                 cmd = navigator.update(radar_pos, time.perf_counter(), facing_deg=facing_deg)
                 _apply_keys(keyboard_ctl, held_keys, cmd.keys)
                 if cmd.yaw:
-                    mouse.move_relative(int(cmd.yaw), 0)
+                    human_mouse.move_relative(int(cmd.yaw), 0)
                 last_move_keys = set(cmd.keys) & set(_OPPOSITE_KEY)
                 was_navigating = True
                 nav_state = cmd.state
@@ -1113,25 +1367,27 @@ def preview_process(
     # Load the waypoint graph so the overlay can show nodes/edges vs the real
     # radar (to calibrate node coordinates). Independent of movement.enabled -
     # you want to SEE the graph while tuning even before turning movement on.
-    nav_graph = None
-    nav_mesh = None
-    try:
-        from movement import WaypointGraph
-        graph_path = os.path.join(
-            config.movement.maps_dir, f"{config.movement.map_name}.json")
-        if os.path.exists(graph_path):
-            nav_graph = WaypointGraph.from_json(graph_path)
-        # Also load the navmesh so the overlay shows the ACCURATE walkable
-        # mesh (aligned to the radar), not just the coarse hand graph.
-        from movement.navmesh import NavMesh
-        nm_name = config.movement.map_name
-        if not nm_name.startswith(("de_", "cs_", "ar_")):
-            nm_name = "de_" + nm_name
-        nm_path = os.path.join(config.movement.navdata_dir, f"{nm_name}_navmesh.json")
-        if os.path.exists(nm_path):
-            nav_mesh = NavMesh.from_json(nm_path)
-    except Exception as e:
-        logger.warning(f"Could not load nav graph/mesh for overlay: {e}")
+    # Wrapped so it can reload when the auto map detector switches maps.
+    def _load_overlay(map_name):
+        graph_o = mesh_o = None
+        try:
+            from movement import WaypointGraph
+            gp = os.path.join(config.movement.maps_dir, f"{map_name}.json")
+            if os.path.exists(gp):
+                graph_o = WaypointGraph.from_json(gp)
+            from movement.navmesh import NavMesh
+            nm = map_name
+            if not nm.startswith(("de_", "cs_", "ar_")):
+                nm = "de_" + nm
+            np_ = os.path.join(config.movement.navdata_dir, f"{nm}_navmesh.json")
+            if os.path.exists(np_):
+                mesh_o = NavMesh.from_json(np_)
+        except Exception as e:
+            logger.warning(f"Could not load nav graph/mesh for overlay: {e}")
+        return graph_o, mesh_o
+
+    overlay_map = config.movement.map_name
+    nav_graph, nav_mesh = _load_overlay(overlay_map)
 
     while not stop_event.is_set():
         try:
@@ -1142,6 +1398,13 @@ def preview_process(
         # One snapshot per frame instead of ~13 Manager-dict IPC round-trips
         # (preview is read-only w.r.t. shared_state).
         state = shared_state.copy()
+
+        # Reload the overlay if the auto map detector switched maps, so the
+        # mesh/route drawn matches the map the navigator is now using.
+        cur_map = state.get("current_map", overlay_map)
+        if cur_map and cur_map != overlay_map:
+            overlay_map = cur_map
+            nav_graph, nav_mesh = _load_overlay(overlay_map)
 
         # Draw FPS
         if config.preview.show_fps:
@@ -1224,6 +1487,21 @@ def preview_process(
             else:
                 move_text, mcolor = "MOVE: OFF (\\ to activate)", (128, 128, 128)
             cv2.putText(img, move_text, (310, 210), font, 1.0, mcolor, 2, cv2.LINE_AA)
+
+            # Auto-map line: honest state - launching / not in a match / the
+            # map the radar is recognised as (not just the default navdata map).
+            if config.movement.auto_map:
+                cur = state.get("current_map", "?")
+                det = state.get("detected_map")
+                if state.get("launching"):
+                    maptext, mcol2 = "MAP: not in match -> LAUNCHING dust2 (bots)...", (0, 0, 255)
+                elif not state.get("in_match"):
+                    maptext, mcol2 = "MAP: NOT IN A MATCH (\\ to auto-launch)", (0, 165, 255)
+                elif det:
+                    maptext, mcol2 = f"MAP: {det}" + (f" -> nav {cur}" if det != cur else ""), (0, 255, 0)
+                else:
+                    maptext, mcol2 = f"MAP: in match, recognising... (nav {cur})", (0, 165, 255)
+                cv2.putText(img, maptext, (310, 290), font, 0.9, mcol2, 2, cv2.LINE_AA)
 
         # Audio-orientation indicator (foundation): shows which side sound is
         # coming from and how loud. Verifies capture works and hints where an

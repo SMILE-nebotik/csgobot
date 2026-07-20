@@ -167,9 +167,16 @@ class DamageScanConfig:
     health. Complements audio orientation - whichever spots the threat first.
     """
     enabled: bool = True
-    frames: int = 22            # how many frames the sweep lasts (~0.4s @ 55fps)
-    yaw_per_frame: int = 260    # mouse units/frame; frames*this ~= a ~180 turn
-    direction: int = 1         # +1 sweep right, -1 left (flip if it feels wrong)
+    # A real ~180 turn to look behind, computed from the sensitivity (x360) so
+    # it always lands ~turn_degrees regardless of sens - the old fixed
+    # yaw_per_frame*frames only reached ~126 and felt sluggish.
+    turn_degrees: float = 180.0  # how far to spin to check your back
+    turn_frames: int = 10        # frames to complete the turn (fewer = FASTER)
+    # After turning, hold still this many frames so the detector can actually
+    # catch the now-revealed attacker BEFORE navigation resumes - this is what
+    # stops the scan and the walker fighting over the camera ("вони борються").
+    settle_frames: int = 6
+    direction: int = 1          # +1 turn right, -1 left (flip if it feels wrong)
     cooldown_s: float = 1.0     # min gap between sweeps (avoid re-triggering)
 
 
@@ -386,6 +393,10 @@ class HotkeyConfig:
     activation: int = 58  # CAPS LOCK - toggles aim/shoot
     movement_activation: str = "\\"  # backslash - toggles map movement (separate from aim)
     record_waypoint: str = "]"  # log current radar position (graph calibration, Phase D)
+    learn_map: str = "ctrl+p"   # save the current radar as this map's signature
+                                # (learned-mode auto-recognition)
+    record_click: str = "ctrl+k"  # record current mouse pos as a launch-flow
+                                  # click point (-> launch_clicks_file)
     change_team: str = "ctrl+t"
     cycle_weapon: str = "ctrl+g"
     exit: str = "ctrl+q"
@@ -429,13 +440,20 @@ class MovementConfig:
     # --- waypoints / route ---
     waypoint_reach_frac: float = 0.045  # radar-local distance = "arrived"
     walk: bool = False                  # hold shift (walk) instead of run
+    # Patrol goal selection: True = pick a RANDOM reachable navmesh area each
+    # time (route varies every goal - fixes "only ever walks the same 3
+    # spots"); False = deterministic ping-pong over sampled patrol points.
+    patrol_random: bool = True
     # If the heading error to the next point exceeds this, turn IN PLACE first
     # (stop walking) instead of curving toward it - prevents orbiting a nearby
     # point or curving into a wall. Higher = walks-and-turns for moderate
     # errors (smoother), only stops to turn for sharp ones.
     turn_in_place_deg: float = 70.0
-    # Facing/steering stability (the cone-read facing can be jumpy):
-    facing_smooth: float = 0.35      # EMA on facing angle (lower = smoother/laggier)
+    # Facing/steering stability. NOTE: the primary facing smoothing now lives
+    # in the minimap reader (MinimapConfig.facing_smooth) - this navigator EMA
+    # is deliberately LIGHT (high factor) on top so the two don't stack into
+    # visible lag; it only takes the edge off between-frame steering.
+    facing_smooth: float = 0.6       # EMA on facing angle (higher = lighter here)
     facing_flip_reject_deg: float = 110.0  # ignore one-frame ~flips bigger than this
     steer_deadzone_deg: float = 7.0  # |error| below this -> no yaw (kills jitter)
     turn_hysteresis_deg: float = 18.0  # exit turn-in-place this far below the enter threshold
@@ -452,11 +470,75 @@ class MovementConfig:
     # --- stuck recovery ---
     stuck_move_frac: float = 0.004      # per-frame move below this = "not moving"
     stuck_frames: int = 40              # consecutive stuck frames -> recover
-    recover_frames: int = 15            # frames of hard-turn+strafe to peel off
+    recover_frames: int = 15            # frames of jump+strafe to peel off
+    recover_jump: bool = True           # add jump (space) to recovery - a jump
+                                        # frees the bot far more often than
+                                        # strafing alone ("вирішується пробілом").
+                                        # Only fires on a GENUINE stall while
+                                        # walking forward (not on turns/timer).
 
     # --- combat handoff ---
     counter_strafe: bool = True         # tap opposite key to stop dead before shooting
     counter_strafe_ms: float = 60.0
+
+    # Human-like mouse motion (utils/human_mouse.py, WindMouse): route the big
+    # NON-COMBAT camera turns (navigation steering + the damage-scan sweep)
+    # through a curved/jittered WindMouse path instead of one rigid delta. Aim
+    # tracking is intentionally left precise (not humanized).
+    humanize_mouse: bool = True
+
+    # --- auto map detect + auto-launch (movement/map_detector.py) ---
+    # auto_map: recognise the current map from the radar (matched against the
+    # signatures you capture with the "learn map" hotkey, ctrl+p) and switch
+    # the navdata to match. A newly-matched map must stay matched for
+    # auto_map_stable_frames before we actually switch (debounce).
+    auto_map: bool = True
+    # Detection source: "navmesh" compares the radar to each map's walkable
+    # navmesh SILHOUETTE (zero setup - uses the meshes in navdata_dir);
+    # "learned" matches thumbnails captured with the learn-map hotkey (ctrl+p).
+    auto_map_source: str = "navmesh"
+    auto_map_min_score: float = 0.35     # match confidence below this = unknown
+    auto_map_stable_frames: int = 20
+    map_sig_dir: str = "./movement/navdata/radar_sigs"
+    # auto_launch: if the map stays UNKNOWN for unknown_secs while movement is
+    # on (and you're not in a fight), auto-start a bots match. relaunch_
+    # cooldown_s stops it firing repeatedly.
+    auto_launch: bool = True
+    # "In a match?" comes from GSI (player.activity), or falls back to matching
+    # the radar to a navmesh silhouette. If we've been OUT of a match for this
+    # long while movement is on, we're in the menu -> auto-launch. Short so it
+    # reacts almost immediately to pressing '\' in the menu; long enough not to
+    # fire on a brief signal dropout. relaunch_cooldown_s covers the map-load
+    # time so it doesn't re-fire while the launched match is still loading.
+    unknown_secs: float = 2.5
+    # Keep "in a match" sticky for this long after the last positive signal, so
+    # a one-frame dropout doesn't stop the bot walking (navigation gate).
+    cone_sticky_s: float = 1.0
+    relaunch_cooldown_s: float = 40.0
+
+    # How to auto-launch: "click" drives the menu with real mouse clicks (no
+    # dev console / cfg needed); "console" opens the console and runs
+    # practice_commands (needs the dev console + cfg/cs2bot_practice.cfg).
+    launch_method: str = "click"
+    # Click flow (launch_method="click"): ordered (x_frac, y_frac) SCREEN
+    # positions to left-click through - Play ▶ Practice ▶ mode ▶ map ▶ GO.
+    # Defaults MEASURED from a real 2560x1600 CS2 menu (Play ▸ Practice ▸
+    # Deathmatch ▸ Dust II tile ▸ GO). If your resolution/layout differs, hover
+    # each button in-game and press the record_click hotkey (ctrl+k); recorded
+    # points go to launch_clicks_file, which - if present - OVERRIDES this list.
+    launch_clicks: List[Tuple[float, float]] = field(default_factory=lambda: [
+        (0.399, 0.038),   # PLAY tab
+        (0.362, 0.073),   # PRACTICE sub-tab
+        (0.375, 0.100),   # DEATHMATCH (has bots)
+        (0.440, 0.238),   # Dust II map tile
+        (0.658, 0.662),   # GO
+    ])
+    launch_click_delay_s: float = 0.8
+    launch_clicks_file: str = "./movement/maps/launch_clicks.txt"
+    # console fallback (launch_method="console")
+    console_key: str = "grave"           # CS2 dev-console toggle (the ` key)
+    practice_commands: List[str] = field(
+        default_factory=lambda: ["exec cs2bot_practice"])
 
 
 @dataclass
@@ -513,6 +595,19 @@ class MinimapConfig:
     cone_s_max: int = 70
     cone_v_min: int = 180
     cone_min_px: int = 3
+    # Temporal stability (aiming/minimap.py) - fixes the jittering facing arrow
+    # and the occasional jump onto an enemy red dot when the cone isn't
+    # readable for a frame:
+    # - facing_smooth: EMA factor on the cone-facing angle, applied at the
+    #   sensor so BOTH the preview arrow and the navigator get a steady heading
+    #   (lower = smoother/laggier). This is now the primary facing smoothing;
+    #   the navigator's own EMA is light on top.
+    # - facing_flip_reject_deg: ignore one-frame facing jumps bigger than this.
+    # - track_max_jump_frac: player-blip move (radar-frac) above which we treat
+    #   it as a teleport/respawn and drop the temporal anchor.
+    facing_smooth: float = 0.4
+    facing_flip_reject_deg: float = 100.0
+    track_max_jump_frac: float = 0.15
 
 
 @dataclass

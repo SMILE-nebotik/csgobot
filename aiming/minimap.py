@@ -20,6 +20,15 @@ import cv2
 import numpy as np
 
 
+def _wrap180(a: float) -> float:
+    """Wrap an angle (deg) to [-180, 180]."""
+    while a > 180.0:
+        a -= 360.0
+    while a < -180.0:
+        a += 360.0
+    return a
+
+
 class MinimapReader:
     """Finds the local player's blip on the radar.
 
@@ -46,6 +55,9 @@ class MinimapReader:
         cone_s_max: int = 70,
         cone_v_min: int = 180,
         cone_min_px: int = 3,
+        facing_smooth: float = 0.4,
+        facing_flip_reject_deg: float = 100.0,
+        track_max_jump_frac: float = 0.15,
     ):
         self.left_frac = left_frac
         self.top_frac = top_frac
@@ -62,6 +74,20 @@ class MinimapReader:
         self.cone_s_max = cone_s_max
         self.cone_v_min = cone_v_min
         self.cone_min_px = cone_min_px
+
+        # --- Temporal stability (fixes "arrow jitters" + "enemy red dot read
+        # as the player") ---
+        # facing_smooth: EMA factor on the (noisy, few-pixel) cone facing angle,
+        #   applied HERE at the sensor so preview + navigator both get a stable
+        #   angle. facing_flip_reject_deg: damp one-frame ~flips (noise).
+        # track_max_jump_frac: if the player blip jumps farther than this in one
+        #   frame it's a teleport/respawn, so drop the temporal anchor instead
+        #   of dragging it across the map.
+        self.facing_smooth = facing_smooth
+        self.facing_flip_reject_deg = facing_flip_reject_deg
+        self.track_max_jump_frac = track_max_jump_frac
+        self._last_pos: Optional[Tuple[float, float]] = None  # last player (frame-frac)
+        self._facing_ema: Optional[float] = None
 
     def rect_pixels(self, frame_w: int, frame_h: int) -> Tuple[int, int, int, int]:
         """The radar search rectangle in pixel coords (x0, y0, x1, y1) -
@@ -134,8 +160,23 @@ class MinimapReader:
         dx = (xs.mean() + x0) - cx
         dy = (ys.mean() + y0) - cy
         if abs(dx) < 1e-6 and abs(dy) < 1e-6:
-            return None
-        return float(np.degrees(np.arctan2(dy, dx)))
+            return self._facing_ema
+        raw = float(np.degrees(np.arctan2(dy, dx)))
+        return self._smooth_facing(raw)
+
+    def _smooth_facing(self, facing: float) -> float:
+        """EMA the raw cone-facing angle with one-frame flip rejection, so the
+        preview arrow and the navigator both get a steady heading instead of a
+        jittering one (the cone is only a few pixels, so the raw centroid
+        direction is noisy)."""
+        if self._facing_ema is None:
+            self._facing_ema = facing
+            return facing
+        diff = _wrap180(facing - self._facing_ema)
+        if abs(diff) > self.facing_flip_reject_deg:
+            diff *= 0.15   # implausible one-frame flip -> damp hard, don't follow
+        self._facing_ema = _wrap180(self._facing_ema + self.facing_smooth * diff)
+        return self._facing_ema
 
     def read(self, frame: np.ndarray) -> Optional[Tuple[float, float]]:
         """Return the player blip position as (fx, fy) fractions of the WHOLE
@@ -166,18 +207,21 @@ class MinimapReader:
 
         # The bright/saturated mask catches BOTH the local player AND enemy
         # dots (red on the radar) - picking "largest blob" would sometimes
-        # grab an enemy and wreck position/facing. But only the LOCAL PLAYER
-        # has a white FOV cone next to its dot, so we score each candidate by
-        # how many whitish cone pixels sit around it and pick the one with a
-        # cone. Enemies have none -> never chosen (unless no cone is visible
-        # at all this frame, in which case we fall back to the largest blob).
+        # grab an enemy and wreck position/facing. Disambiguation, in order:
+        #   1. Only the LOCAL PLAYER has a white FOV cone next to its dot, so
+        #      prefer the candidate with the most whitish cone pixels around it.
+        #   2. If NO candidate has a cone this frame, pick the one NEAREST last
+        #      frame's player position (temporal continuity) rather than the
+        #      largest blob - that's what stops a momentary jump onto an enemy
+        #      red dot when the cone briefly isn't readable.
+        #   3. Only with no cone AND no history do we fall back to largest area.
         s = hsv[:, :, 1]
         v = hsv[:, :, 2]
         cone_mask = (s < self.cone_s_max) & (v > self.cone_v_min)
         ch, cw = mask.shape
         r = self.cone_window_px
 
-        best = None            # (cone_score, area, cx, cy)
+        cands_info = []   # (cone_score, area, fx, fy)
         for c in cands:
             m = cv2.moments(c)
             if m["m00"] == 0:
@@ -188,12 +232,30 @@ class MinimapReader:
             xb, yb = min(cw, int(cx + r)), min(ch, int(cy + r))
             cone_score = int(cone_mask[ya:yb, xa:xb].sum())
             area = cv2.contourArea(c)
-            rank = (cone_score, area)
-            if best is None or rank > (best[0], best[1]):
-                best = (cone_score, area, cx, cy)
+            fx = (x0 + cx) / w
+            fy = (y0 + cy) / h
+            cands_info.append((cone_score, area, fx, fy))
 
-        if best is None:
+        if not cands_info:
             return None
-        fx = (x0 + best[2]) / w
-        fy = (y0 + best[3]) / h
-        return (fx, fy)
+
+        with_cone = [c for c in cands_info if c[0] >= self.cone_min_px]
+        if with_cone:                                  # (1) real player cone
+            chosen = max(with_cone, key=lambda c: (c[0], c[1]))
+        elif self._last_pos is not None:               # (2) temporal continuity
+            lx, ly = self._last_pos
+            chosen = min(cands_info,
+                         key=lambda c: (c[2] - lx) ** 2 + (c[3] - ly) ** 2)
+        else:                                          # (3) cold start
+            chosen = max(cands_info, key=lambda c: c[1])
+
+        pos = (chosen[2], chosen[3])
+        # Teleport/respawn: a huge one-frame jump means the old anchor is stale;
+        # accept the new position but reset facing history so it re-learns.
+        if (self._last_pos is not None
+                and ((pos[0] - self._last_pos[0]) ** 2
+                     + (pos[1] - self._last_pos[1]) ** 2) ** 0.5
+                > self.track_max_jump_frac):
+            self._facing_ema = None
+        self._last_pos = pos
+        return pos

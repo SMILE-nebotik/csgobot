@@ -105,6 +105,15 @@ def run_gsi_server(shared_state: dict, stop_event, config) -> None:
                 hp = ps.get("health")
                 if hp is not None:
                     shared_state["health"] = int(hp)
+                # Player activity ("playing" in a game, "menu"/"textinput" in
+                # menus) + current map name: the exact, game-authoritative
+                # answer to "am I in a match, and which map?" - far more
+                # reliable than reading it off the radar image. Set every packet
+                # (CS2 sends full state) so they reflect the latest, including
+                # None when the field is absent (e.g. map is absent in menus).
+                player = payload.get("player") or {}
+                shared_state["gsi_activity"] = player.get("activity")
+                shared_state["gsi_map"] = (payload.get("map") or {}).get("name")
             except Exception as e:  # never let one bad packet kill the server
                 logger.debug(f"GSI parse error: {e}")
 
