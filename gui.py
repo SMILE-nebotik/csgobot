@@ -1,10 +1,11 @@
 """cs2bot control panel. Run: python gui.py
 
-Picks model/mission/preview, saves the choice to gui_config.json
+Picks model/game mode/preview, saves the choice to gui_config.json
 (config.py::create_default_config() applies it), and starts/stops the bot
 as a child process via QProcess. No map picker: the bot auto-detects the
-map in-game (MapStateTracker) and auto-launch now picks a random recorded
-map itself (main.py::_load_launch_clicks) - nothing to configure here.
+map in-game (MapStateTracker), and auto-launch uses one shared recorded
+click list (movement/maps/launch_clicks.txt, ctrl+k in-game) - nothing to
+configure here.
 """
 
 import glob
@@ -25,7 +26,16 @@ from presets import AGGRESSION_PRESETS, PRESET_LABELS
 
 ROOT = Path(__file__).resolve().parent
 MAPS_DIR = ROOT / "movement" / "maps"
-MISSIONS = ["patrol", "rush_a", "rush_b", "hunt"]
+# (label, mission) - "Місія" (patrol/rush_a/rush_b/hunt) was the internal
+# movement-strategy naming, meaningless at a glance. Users think in terms of
+# game modes instead, so the GUI shows those; DM maps to the patrol
+# strategy (a good fit for it). 5v5/2v2 aren't wired up to anything mission-
+# specific yet - placeholders, disabled in the dropdown (2026-07-21).
+GAME_MODES = [
+    ("DM", "patrol"),
+    ("5v5 (в розробці)", "rush_a"),
+    ("2v2 (в розробці)", "rush_a"),
+]
 
 STYLE = """
 QWidget { background: #1e1f26; color: #e6e6e6; font-size: 13px; }
@@ -98,11 +108,14 @@ class MainWindow(QMainWindow):
         form.addWidget(QLabel("Модель"))
         form.addWidget(self.model_box)
 
-        self.mission_box = QComboBox()
-        self.mission_box.addItems(MISSIONS)
-        self._select(self.mission_box, cur.movement.mission)
-        form.addWidget(QLabel("Місія"))
-        form.addWidget(self.mission_box)
+        self.mode_box = QComboBox()
+        for label, mission in GAME_MODES:
+            self.mode_box.addItem(label, userData=mission)
+        for i in range(1, self.mode_box.count()):  # 5v5/2v2 - not wired up yet
+            self.mode_box.model().item(i).setEnabled(False)
+        self.mode_box.setCurrentIndex(0)
+        form.addWidget(QLabel("Режим"))
+        form.addWidget(self.mode_box)
 
         self.team_box = QComboBox()
         self.team_box.addItems(["CT", "T", "Авто"])
@@ -127,6 +140,10 @@ class MainWindow(QMainWindow):
         self.auto_activate_box = QCheckBox("Авто-увімкнути все (без CAPS LOCK / \\)")
         self.auto_activate_box.setChecked(cur.auto_activate_all)
         form.addWidget(self.auto_activate_box)
+
+        self.auto_buy_box = QCheckBox("Авто-купівля зброї")
+        self.auto_buy_box.setChecked(cur.aim.auto_buy.enabled)
+        form.addWidget(self.auto_buy_box)
 
         self.click_hint = QLabel()
         self.click_hint.setWordWrap(True)
@@ -190,16 +207,17 @@ class MainWindow(QMainWindow):
         import json
         data = {
             "weights_path": self.model_box.currentText(),
-            "mission": self.mission_box.currentText(),
+            "mission": self.mode_box.currentData(),
             "preview_enabled": self.preview_box.isChecked(),
             "auto_activate_all": self.auto_activate_box.isChecked(),
+            "auto_buy_enabled": self.auto_buy_box.isChecked(),
             "aggression": self.aggression_box.currentData(),
         }
         botconfig.GUI_CONFIG_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
     def _toggle_inputs(self, enabled: bool) -> None:
-        for w in (self.model_box, self.mission_box, self.preview_box,
-                  self.auto_activate_box, self.aggression_box):
+        for w in (self.model_box, self.mode_box, self.preview_box,
+                  self.auto_activate_box, self.auto_buy_box, self.aggression_box):
             w.setEnabled(enabled)
 
     def _play(self) -> None:

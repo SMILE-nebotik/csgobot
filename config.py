@@ -188,6 +188,13 @@ class AutoBuyConfig:
     buy_keys: List[str] = field(default_factory=lambda: ["b", "4", "2"])
     key_delay_ms: float = 150.0   # gap between each keypress
     cooldown_s: float = 3.0       # retry this often while still no gun (e.g. not enough money)
+    # Gap between the buy menu closing (final "b") and the weapon-select "1"
+    # tap that follows it - needs to be much longer than key_delay_ms (the
+    # menu-close/equip transition needs time to actually settle), but must
+    # NOT be a blocking sleep (2026-07-21, user asked for ~1-2s here - a
+    # literal time.sleep() that long would freeze the whole bot, including
+    # aim, mid-buy). Scheduled via pending_weapon_select_at in main.py instead.
+    equip_delay_s: float = 1.5
     # has_gun must stay False this long before acting - the one frame right
     # after death/respawn where GSI briefly reports no weapon (before the new
     # loadout lands) isn't "really" no gun.
@@ -415,6 +422,14 @@ class AimConfig:
     # if it's still bothersome after this revert.
     burst_pause_ms: float = 120.0
 
+    # Semi-auto pistols only fire once per press - held-hold+burst logic
+    # above wastes burst_fire_ms doing nothing after that first shot.
+    # main.py's PISTOL_TAP_WEAPONS branch presses+releases every this many
+    # ms instead. Fast on purpose (fastest common pistol RPM territory) -
+    # over-clicking is harmless (the game's own fire-rate cap just ignores
+    # the excess), under-clicking wastes DPS the gun could actually deliver.
+    pistol_tap_interval_ms: float = 120.0
+
     # Auto-shoot settings
     auto_shoot: bool = True
 
@@ -545,7 +560,16 @@ class MovementConfig:
                                        # unreliable -> kickstart (hold W) instead
 
     # --- waypoints / route ---
-    waypoint_reach_frac: float = 0.045  # radar-local distance = "arrived"
+    # radar-local distance = "arrived at this route point". 2026-07-21: was
+    # 0.045 - measured the actual navmesh point spacing (dust2: median
+    # nearest-neighbor 0.0056, p75 0.0103) and found this was 4-8x BIGGER
+    # than the gap between consecutive path points. _advance_if_reached's
+    # "skip past every point already within reach" loop was skipping several
+    # real path points at once on almost every step, collapsing the dense,
+    # wall-hugging navmesh route into much coarser straight segments -
+    # exactly what cuts corners into walls. Lowered to sit below the p75
+    # spacing so a normal step only advances one point at a time.
+    waypoint_reach_frac: float = 0.008
     walk: bool = False                  # hold shift (walk) instead of run
     # Patrol goal selection: True = pick a RANDOM reachable navmesh area each
     # time (route varies every goal - fixes "only ever walks the same 3
@@ -637,14 +661,19 @@ class MovementConfig:
     launch_method: str = "click"
     # Click flow (launch_method="click"): ordered (x_frac, y_frac) SCREEN
     # positions to left-click through - Play ▶ Practice ▶ mode ▶ map ▶ GO.
-    # Fallback defaults (measured from a real 2560x1600 dust2 menu). Per-map
-    # points recorded via ctrl+k win: movement/maps/launch_clicks_<map>.txt.
+    # Fallback defaults, used only when movement/maps/launch_clicks.txt
+    # doesn't exist yet (ctrl+k always wins once you've recorded your own -
+    # see main.py::_load_launch_clicks). 2026-07-21: replaced the old
+    # guessed values with the user's own verified DM recording - the old
+    # ones were wrong. DM-specific for now; 5v5/2v2 auto-launch isn't wired
+    # up yet.
     launch_clicks: List[Tuple[float, float]] = field(default_factory=lambda: [
-        (0.399, 0.038),   # PLAY tab
-        (0.362, 0.073),   # PRACTICE sub-tab
-        (0.375, 0.100),   # DEATHMATCH (has bots)
-        (0.440, 0.238),   # Dust II map tile
-        (0.658, 0.662),   # GO
+        (0.6266, 0.5643),
+        (0.5234, 0.0230),
+        (0.4370, 0.0855),
+        (0.4922, 0.1204),
+        (0.2583, 0.4292),
+        (0.8380, 0.9632),
     ])
     launch_click_delay_s: float = 0.8
     # console fallback (launch_method="console")
@@ -901,5 +930,7 @@ def _apply_gui_overrides(config: AppConfig) -> None:
         config.preview.enabled = bool(data["preview_enabled"])
     if "auto_activate_all" in data:
         config.auto_activate_all = bool(data["auto_activate_all"])
+    if "auto_buy_enabled" in data:
+        config.aim.auto_buy.enabled = bool(data["auto_buy_enabled"])
     from presets import apply_preset
     apply_preset(config.aim, data.get("aggression", "medium"))

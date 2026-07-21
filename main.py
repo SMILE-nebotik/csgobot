@@ -61,6 +61,18 @@ WEAPON_CYCLE = [
     "sg553", "ump45",
 ]
 
+# Semi-auto pistols: holding the mouse button down only fires ONE shot (no
+# repeat), unlike rifles/SMGs - the burst-hold logic below wastes the whole
+# burst_fire_ms window doing nothing after that first shot. These need rapid
+# press+release cycling instead (see is_pistol branch, 2026-07-21 - user
+# noticed the bot was landing "gorgeous" pistol headshots but way slower
+# than it should). cz75 excluded - it's CS2's one actually full-auto pistol
+# and already has its own recoil pattern, so the hold-based path is correct
+# for it.
+PISTOL_TAP_WEAPONS = {
+    "glock", "p2000", "usp", "p250", "fiveseven", "tec9", "deagle", "elite", "r8",
+}
+
 # Opposite movement key, for counter-strafing (tap the opposite of the
 # direction you're moving to stop dead - CS2 accuracy needs a full stop).
 _OPPOSITE_KEY = {"w": "s", "s": "w", "a": "d", "d": "a"}
@@ -724,6 +736,7 @@ def detection_process(
     just_respawned = False  # set on the health 0->positive edge below, consumed by auto-buy
     movement_hold_until = 0.0  # perf_counter() timestamp; movement stays stopped until this passes
     last_bonus_grab_time = 0.0
+    pending_weapon_select_at = None  # perf_counter() deadline to tap "1", or None
     # Last time an enemy was actually visible on screen (any frame, not just
     # while the reload gate itself is checked) - drives the reload grace below.
     last_enemy_seen_time = -1e9   # -inf sentinel: "never seen" doesn't block reload
@@ -891,6 +904,7 @@ def detection_process(
     is_shooting = False  # Track if mouse button is currently pressed
     shot_burst_start = None  # perf_counter() when the current trigger-hold began
     burst_pause_until = None  # perf_counter() deadline of a forced burst_fire_ms cooldown
+    last_pistol_tap_time = -1e9  # -inf sentinel: first pistol shot isn't delayed
 
     while not stop_event.is_set():
         img = frame_buf.read(timeout=0.01)
@@ -1100,51 +1114,79 @@ def detection_process(
                 # threshold doesn't spam start/stop every frame.
                 if config.aim.auto_shoot:
                     now = time.perf_counter()
+                    is_pistol = current_weapon in PISTOL_TAP_WEAPONS
 
-                    if burst_pause_until is not None and now >= burst_pause_until:
-                        burst_pause_until = None
-                    in_burst_pause = burst_pause_until is not None
-
-                    # Controlled burst fire: cut the trigger after
-                    # burst_fire_ms of continuous holding even if still
-                    # dead-on target, then hold off for burst_pause_ms
-                    # before allowing fire to resume. Mimics the short
-                    # bursts a real player uses to control spray, instead
-                    # of relying entirely on recoil.multiplier being tuned
-                    # exactly right.
-                    if (
-                        is_shooting
-                        and config.aim.burst_fire_ms is not None
-                        and shot_burst_start is not None
-                        and (now - shot_burst_start) * 1000.0 >= config.aim.burst_fire_ms
-                    ):
-                        mouse.release()
-                        is_shooting = False
-                        burst_pause_until = now + config.aim.burst_pause_ms / 1000.0
-                        in_burst_pause = True
-                        logger.info(f"Burst pause ({config.aim.burst_fire_ms:.0f}ms fired, {config.aim.burst_pause_ms:.0f}ms cooldown)")
-
-                    start_threshold = max(config.aim.dead_zone, config.aim.shoot_start_distance)
-                    release_threshold = max(start_threshold, config.aim.shoot_release_distance)
-                    active_threshold = release_threshold if is_shooting else start_threshold
-                    if aim_result.pixel_distance <= active_threshold and not in_burst_pause:
-                        # Check confidence requirements
-                        should_shoot = False
-                        if target.is_head and target.confidence >= config.aim.head_confidence:
-                            should_shoot = True
-                        elif not target.is_head and target.confidence >= config.aim.body_confidence:
-                            should_shoot = True
-
-                        if should_shoot and not is_shooting:
-                            mouse.press()
-                            is_shooting = True
-                            logger.info(f"Started shooting! Target: {'HEAD' if target.is_head else 'BODY'}, confidence={target.confidence:.2f}")
-                    else:
-                        # Too far (or in a forced burst pause), release if was shooting
-                        if is_shooting:
-                            mouse.release()
+                    if is_pistol:
+                        # Semi-auto: press+release cycling at
+                        # pistol_tap_interval_ms - see PISTOL_TAP_WEAPONS
+                        # comment. No burst-hold/pause concept here, each
+                        # click already IS one shot.
+                        start_threshold = max(config.aim.dead_zone, config.aim.shoot_start_distance)
+                        release_threshold = max(start_threshold, config.aim.shoot_release_distance)
+                        active_threshold = release_threshold if is_shooting else start_threshold
+                        if aim_result.pixel_distance <= active_threshold:
+                            should_shoot = (
+                                (target.is_head and target.confidence >= config.aim.head_confidence)
+                                or (not target.is_head and target.confidence >= config.aim.body_confidence)
+                            )
+                            if should_shoot:
+                                if not is_shooting:
+                                    is_shooting = True
+                                    logger.info(f"Started shooting (pistol tap-fire)! Target: {'HEAD' if target.is_head else 'BODY'}, confidence={target.confidence:.2f}")
+                                if now - last_pistol_tap_time >= config.aim.pistol_tap_interval_ms / 1000.0:
+                                    mouse.press()
+                                    mouse.release()
+                                    last_pistol_tap_time = now
+                            elif is_shooting:
+                                is_shooting = False
+                        elif is_shooting:
                             is_shooting = False
                             logger.info(f"Stopped shooting (target too far: {aim_result.pixel_distance:.1f}px)")
+                    else:
+                        if burst_pause_until is not None and now >= burst_pause_until:
+                            burst_pause_until = None
+                        in_burst_pause = burst_pause_until is not None
+
+                        # Controlled burst fire: cut the trigger after
+                        # burst_fire_ms of continuous holding even if still
+                        # dead-on target, then hold off for burst_pause_ms
+                        # before allowing fire to resume. Mimics the short
+                        # bursts a real player uses to control spray, instead
+                        # of relying entirely on recoil.multiplier being tuned
+                        # exactly right.
+                        if (
+                            is_shooting
+                            and config.aim.burst_fire_ms is not None
+                            and shot_burst_start is not None
+                            and (now - shot_burst_start) * 1000.0 >= config.aim.burst_fire_ms
+                        ):
+                            mouse.release()
+                            is_shooting = False
+                            burst_pause_until = now + config.aim.burst_pause_ms / 1000.0
+                            in_burst_pause = True
+                            logger.info(f"Burst pause ({config.aim.burst_fire_ms:.0f}ms fired, {config.aim.burst_pause_ms:.0f}ms cooldown)")
+
+                        start_threshold = max(config.aim.dead_zone, config.aim.shoot_start_distance)
+                        release_threshold = max(start_threshold, config.aim.shoot_release_distance)
+                        active_threshold = release_threshold if is_shooting else start_threshold
+                        if aim_result.pixel_distance <= active_threshold and not in_burst_pause:
+                            # Check confidence requirements
+                            should_shoot = False
+                            if target.is_head and target.confidence >= config.aim.head_confidence:
+                                should_shoot = True
+                            elif not target.is_head and target.confidence >= config.aim.body_confidence:
+                                should_shoot = True
+
+                            if should_shoot and not is_shooting:
+                                mouse.press()
+                                is_shooting = True
+                                logger.info(f"Started shooting! Target: {'HEAD' if target.is_head else 'BODY'}, confidence={target.confidence:.2f}")
+                        else:
+                            # Too far (or in a forced burst pause), release if was shooting
+                            if is_shooting:
+                                mouse.release()
+                                is_shooting = False
+                                logger.info(f"Stopped shooting (target too far: {aim_result.pixel_distance:.1f}px)")
                 else:
                     # Auto-shoot disabled, release if was shooting
                     if is_shooting:
@@ -1274,13 +1316,22 @@ def detection_process(
                 keyboard_ctl.tap(key)
                 time.sleep(config.aim.auto_buy.key_delay_ms / 1000.0)
             keyboard_ctl.tap("b")
-            time.sleep(config.aim.auto_buy.key_delay_ms / 1000.0)
             # Weapon slot 1 = primary (not a buy-menu number - this is the
             # separate "select weapon" keybind, only meaningful once the buy
             # menu is closed). 2026-07-21, user: kept running around with the
             # pistol still out after buying - this forces the switch to the
-            # just-bought rifle.
+            # just-bought rifle. Scheduled equip_delay_s out instead of a
+            # blocking sleep here - a 1-2s time.sleep() would freeze the
+            # WHOLE bot (aim included) for that long, every single buy.
+            pending_weapon_select_at = time.perf_counter() + config.aim.auto_buy.equip_delay_s
+
+        if (
+            pending_weapon_select_at is not None
+            and time.perf_counter() >= pending_weapon_select_at
+            and keyboard_ctl is not None
+        ):
             keyboard_ctl.tap("1")
+            pending_weapon_select_at = None
 
         # Deathmatch bonus weapon: press `key` (default drop/G) periodically
         # to claim it whenever it's active - GSI has no "bonus active right
