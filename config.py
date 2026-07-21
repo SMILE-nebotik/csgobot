@@ -175,6 +175,52 @@ class AutoReloadConfig:
 
 
 @dataclass
+class AutoBuyConfig:
+    """Auto-buy when GSI reports no gun in the loadout yet - round start
+    (freezetime, before the player bought) in competitive/casual, or a fresh
+    Deathmatch respawn without one. Presses `buy_keys` in sequence (default
+    B = open buy menu, 4 = rifle category, 2 = second item), then B again to
+    close. Needs GSI (has_gun comes from player.weapons in the state feed).
+    Deathmatch relies on `just_respawned` (main.py) to fire right on the
+    respawn edge instead of waiting out `no_gun_grace_s` - see main.py.
+    """
+    enabled: bool = True
+    buy_keys: List[str] = field(default_factory=lambda: ["b", "4", "2"])
+    key_delay_ms: float = 150.0   # gap between each keypress
+    cooldown_s: float = 3.0       # retry this often while still no gun (e.g. not enough money)
+    # has_gun must stay False this long before acting - the one frame right
+    # after death/respawn where GSI briefly reports no weapon (before the new
+    # loadout lands) isn't "really" no gun.
+    no_gun_grace_s: float = 1.5
+    # Movement stands still for this long after a respawn (or until has_gun
+    # actually goes True, whichever is first - main.py clears the hold early)
+    # so the bot isn't already running off while the buy sequence is still
+    # mid-menu (2026-07-21, user: it started moving before the purchase
+    # actually landed). Covers the tap sequence itself (~0.6s) plus a buffer
+    # for the game to process the purchase.
+    movement_hold_s: float = 2.0
+
+
+@dataclass
+class DMBonusGrabConfig:
+    """Deathmatch's periodic bonus weapon (HUD: "current period's bonus
+    weapon, remaining time, bonus points" - extra points for kills with it)
+    is claimed by pressing `key` (drop) while it's active. GSI has no signal
+    for "is a bonus active right now", and detecting the HUD reliably needs
+    a reference screenshot we don't have yet - so instead this just presses
+    the key periodically. Safe specifically BECAUSE Deathmatch disables
+    actually dropping your current weapon with it (confirmed by the user) -
+    on any OTHER mode this would drop your weapon on the ground, so it's
+    gated on gsi_mode == "deathmatch" in main.py, not just enabled here.
+    """
+    enabled: bool = True
+    key: str = "g"
+    # 2026-07-21: raised from 3.0 - user flagged 3s as needlessly spammy.
+    # Bonus windows run ~30s, so 8s still lands 3-4 attempts inside one.
+    interval_s: float = 8.0
+
+
+@dataclass
 class DamageScanConfig:
     """React to being shot from an unseen angle. When GSI reports the player's
     health DROP while the bot is active and NO enemy is on screen, sweep the
@@ -389,6 +435,8 @@ class AimConfig:
 
     # Auto-reload (uses GSI ammo)
     auto_reload: AutoReloadConfig = field(default_factory=AutoReloadConfig)
+    auto_buy: AutoBuyConfig = field(default_factory=AutoBuyConfig)
+    dm_bonus_grab: DMBonusGrabConfig = field(default_factory=DMBonusGrabConfig)
 
     # Damage-scan: turn to look when shot by an unseen enemy (uses GSI health)
     damage_scan: DamageScanConfig = field(default_factory=DamageScanConfig)
@@ -695,6 +743,12 @@ class GSIConfig:
 class AppConfig:
     """Main application configuration."""
     window_title: str = "Counter-Strike 2"
+    # Used to auto-sync gsi/gamestate_integration_cs2bot.cfg into CS2's own
+    # cfg folder on startup (main.py::_sync_gsi_cfg) - so an edit to that
+    # file here always actually reaches the game, instead of silently going
+    # stale (2026-07-21: a 3-days-outdated deployed copy, missing "map" and
+    # "player_position", made 2 separate fixes look like they didn't work).
+    cs2_install_dir: str = "~/.local/share/Steam/steamapps/common/Counter-Strike Global Offensive"
 
     # Auto-launch CS2 via Steam if the window isn't found at startup
     # (main.py::_ensure_cs2_running, Linux only). cs2_launch_timeout_s = max
@@ -702,6 +756,11 @@ class AppConfig:
     # checks. Cold-start CS2 easily takes 30-60s+, hence the generous timeout.
     cs2_launch_timeout_s: float = 90.0
     cs2_launch_poll_s: float = 5.0
+    # The window can appear (get_window_rect_safe succeeds) well before CS2
+    # has actually finished rendering its UI - clicking the auto-launch combo
+    # right then lands on nothing. Extra settle time ONLY after a fresh
+    # launch (not when CS2 was already running - no need to wait then).
+    cs2_launch_settle_s: float = 10.0
 
     # If True, aim + movement are ON from the moment the bot starts - no need
     # to press CAPS LOCK / '\' first. Hotkeys still work on top (can still

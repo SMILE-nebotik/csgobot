@@ -24,28 +24,15 @@ import json
 import math
 import os
 import struct
+import sys
 from collections import defaultdict
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from movement.radar_calib import RADAR_CALIB  # noqa: E402 (single source of truth)
+
 CS2 = os.path.expanduser(
     "~/.local/share/Steam/steamapps/common/Counter-Strike Global Offensive")
-
-# Standard CS2 radar calibration (resource/overviews/<map>.txt: pos_x, pos_y,
-# scale) for the common maps. world->overview-pixel: px=(wx-pos_x)/scale,
-# py=(pos_y-wy)/scale; overview image is 1024px. dust2 verified against a real
-# screenshot (nav areas land on walkable radar regions). Others are the
-# well-known community values - verify/adjust with the preview overlay.
-RADAR_CALIB = {
-    "de_dust2":   (-2476.0, 3239.0, 4.4),
-    "de_mirage":  (-3230.0, 1713.0, 5.0),
-    "de_inferno": (-2087.0, 3870.0, 4.9),
-    "de_nuke":    (-3453.0, 2887.0, 7.0),
-    "de_ancient": (-2953.0, 2164.0, 5.0),
-    "de_vertigo": (-3168.0, 1762.0, 4.0),
-    "de_anubis":  (-2796.0, 3328.0, 5.22),
-    "de_overpass": (-4831.0, 1781.0, 5.2),
-    "de_train":   (-2308.0, 2078.0, 4.082),
-}
 
 
 def find_corner_cloud(data: bytes):

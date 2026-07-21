@@ -1,0 +1,21 @@
+{
+  "_comment": "cs_office waypoint graph. Coordinates are radar-local (0..1), taken straight from CS2's own resource/overviews/cs_office.txt (CTSpawn/TSpawn/Hostage fractions) - not guessed, but still just anchor points, not a real callout graph like dust2's. Hostage map - no bombsites, so rush_a/rush_b have nothing to target here (graceful no-op, see missions.py RushMission). A navmesh exists (cs_office_navmesh.json) so patrol/hunt goals come from the real mesh regardless. Refine with the record-waypoint hotkey if you want proper callouts.",
+  "nodes": {
+    "t_spawn":   [0.78, 0.30],
+    "ct_spawn":  [0.16, 0.89],
+    "hostage_1": [0.84, 0.27],
+    "hostage_2": [0.84, 0.48],
+    "hostage_3": [0.91, 0.48],
+    "hostage_4": [0.77, 0.48],
+    "hostage_5": [0.77, 0.55]
+  },
+  "edges": [
+    ["t_spawn", "hostage_1"],
+    ["hostage_1", "hostage_2"],
+    ["hostage_2", "hostage_3"],
+    ["hostage_2", "hostage_4"],
+    ["hostage_4", "hostage_5"],
+    ["hostage_5", "ct_spawn"]
+  ],
+  "patrol": ["t_spawn", "hostage_1", "hostage_2", "hostage_3", "hostage_4", "hostage_5", "ct_spawn"]
+}

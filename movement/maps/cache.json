@@ -1,0 +1,16 @@
+{
+  "_comment": "de_cache waypoint graph. Coordinates are radar-local (0..1), taken straight from CS2's own resource/overviews/de_cache.txt (CTSpawn/TSpawn/bombA/bombB fractions) - not guessed, but still just 4 anchor points, not a real callout graph like dust2's. A navmesh exists for this map (de_cache_navmesh.json) so patrol goals come from the real mesh regardless; this graph mainly exists so rush_a/rush_b have a_site/b_site to target, and so build_navigator() has something to load. Refine with the record-waypoint hotkey if you want proper callouts.",
+  "nodes": {
+    "t_spawn":  [0.887, 0.585],
+    "ct_spawn": [0.098, 0.473],
+    "a_site":   [0.325, 0.26],
+    "b_site":   [0.345, 0.79]
+  },
+  "edges": [
+    ["t_spawn", "a_site"],
+    ["t_spawn", "b_site"],
+    ["ct_spawn", "a_site"],
+    ["ct_spawn", "b_site"]
+  ],
+  "patrol": ["t_spawn", "a_site", "ct_spawn", "b_site"]
+}

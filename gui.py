@@ -104,6 +104,13 @@ class MainWindow(QMainWindow):
         form.addWidget(QLabel("Місія"))
         form.addWidget(self.mission_box)
 
+        self.team_box = QComboBox()
+        self.team_box.addItems(["CT", "T", "Авто"])
+        self.team_box.setEnabled(False)
+        self.team_box.setToolTip("В розробці - вибір команди для гри поки не реалізований")
+        form.addWidget(QLabel("Команда (в розробці)"))
+        form.addWidget(self.team_box)
+
         self.aggression_box = QComboBox()
         for key in ("calm", "medium", "aggressive"):
             self.aggression_box.addItem(PRESET_LABELS[key], userData=key)

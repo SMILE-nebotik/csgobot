@@ -63,6 +63,60 @@ def parse_active_weapon(payload: dict) -> Optional[Tuple[str, int, int, bool]]:
     return None
 
 
+# GSI's per-weapon "type" for a PRIMARY weapon - deliberately excludes
+# "Pistol": everyone always has a starting/backup pistol, so counting it
+# would make auto-buy think a rifle round is already sorted and never fire
+# (2026-07-21 bug report: "якщо є пістолет ... то вже не купляє зброю").
+_PRIMARY_TYPES = {"Rifle", "SniperRifle", "Submachine Gun", "Shotgun", "Machine Gun"}
+
+
+def player_has_primary(payload: dict) -> Optional[bool]:
+    """True if player.weapons has a PRIMARY weapon (rifle/smg/shotgun/sniper/
+    mg - NOT the pistol everyone always has), in any state (holstered while
+    the knife is out still counts - don't trigger auto-buy just because the
+    player switched to the knife). None if the payload has no weapons info
+    (e.g. a heartbeat)."""
+    player = payload.get("player")
+    if not isinstance(player, dict):
+        return None
+    weapons = player.get("weapons")
+    if not isinstance(weapons, dict):
+        return None
+    return any(
+        isinstance(w, dict) and w.get("type") in _PRIMARY_TYPES
+        for w in weapons.values()
+    )
+
+
+def parse_player_position(payload: dict) -> Optional[Tuple[float, float, float, float, float, float]]:
+    """(x, y, z, forward_x, forward_y, forward_z) from GSI's "player_position"
+    component, or None if that component isn't enabled in the cfg (see
+    gamestate_integration_cs2bot.cfg) or the fields are missing this packet.
+    Both position and forward are Valve's comma-separated-string format
+    ("1234.5, -678.9, 12.3"), not JSON arrays.
+
+    This is EXACT world position from the game engine, not a computer-vision
+    guess off the radar image - main.py prefers it over the image-based
+    MinimapReader position when available (2026-07-21: fixes 2D-radar
+    ambiguity between overlapping-but-different-height areas, e.g. dust2
+    "short" sitting almost directly above CT spawn, which is invisible on a
+    flat top-down radar - the bot was mixing the two up).
+    """
+    player = payload.get("player")
+    if not isinstance(player, dict):
+        return None
+    pos_s = player.get("position")
+    fwd_s = player.get("forward")
+    if not pos_s or not fwd_s:
+        return None
+    try:
+        x, y, z = (float(v) for v in pos_s.split(","))
+        fx, fy, fz = (float(v) for v in fwd_s.split(","))
+    except (ValueError, TypeError):
+        return None
+    return (x, y, z, fx, fy, fz)
+
+
 def _store(shared_state: dict, parsed: Optional[Tuple[str, int, int, bool]]) -> None:
     """Write a parsed weapon tuple into shared_state, marking GSI alive."""
     shared_state["gsi_alive"] = True
@@ -100,6 +154,18 @@ def run_gsi_server(shared_state: dict, stop_event, config) -> None:
                     return
             try:
                 _store(shared_state, parse_active_weapon(payload))
+                has_primary = player_has_primary(payload)
+                if has_primary is not None:
+                    shared_state["has_gun"] = has_primary
+                pos = parse_player_position(payload)
+                if pos is not None:
+                    if "gsi_pos" not in shared_state:
+                        logger.info(
+                            "player_position is live - exact GSI position/facing "
+                            "active (not the radar-image guess)."
+                        )
+                    shared_state["gsi_pos"] = pos[:3]
+                    shared_state["gsi_forward"] = pos[3:]
                 # Health (player_state) - drives the damage-scan reaction.
                 ps = (payload.get("player") or {}).get("state") or {}
                 hp = ps.get("health")
@@ -108,12 +174,30 @@ def run_gsi_server(shared_state: dict, stop_event, config) -> None:
                 # Player activity ("playing" in a game, "menu"/"textinput" in
                 # menus) + current map name: the exact, game-authoritative
                 # answer to "am I in a match, and which map?" - far more
-                # reliable than reading it off the radar image. Set every packet
-                # (CS2 sends full state) so they reflect the latest, including
-                # None when the field is absent (e.g. map is absent in menus).
+                # reliable than reading it off the radar image.
+                # gsi_activity is sticky: only overwrite when the payload
+                # actually HAS it (2026-07-21 bug - on death/observing a
+                # teammate, some packets briefly omit "player"/"activity" even
+                # though the match is still live; a bare .get() was nulling
+                # gsi_activity on those packets, which main.py read as "left
+                # the match" and could fire auto-launch mid-round). A packet
+                # genuinely sent from the menu still explicitly reports
+                # activity="menu" - it doesn't omit the key, so this doesn't
+                # weaken real menu detection.
+                # gsi_map is NOT sticky - "map" is genuinely absent (not just
+                # omitted-by-glitch) whenever you're actually in the menu, so
+                # that transition needs to keep going through as None.
                 player = payload.get("player") or {}
-                shared_state["gsi_activity"] = player.get("activity")
-                shared_state["gsi_map"] = (payload.get("map") or {}).get("name")
+                activity = player.get("activity")
+                if activity is not None:
+                    shared_state["gsi_activity"] = activity
+                map_obj = payload.get("map") or {}
+                shared_state["gsi_map"] = map_obj.get("name")
+                # "competitive"/"casual"/"deathmatch"/... - drives the DM
+                # bonus-weapon key press (main.py) - gated on this specifically
+                # because pressing that key on any OTHER mode drops your
+                # current weapon; only Deathmatch disables that side effect.
+                shared_state["gsi_mode"] = map_obj.get("mode")
             except Exception as e:  # never let one bad packet kill the server
                 logger.debug(f"GSI parse error: {e}")
 

@@ -45,6 +45,7 @@ from aiming.minimap import MinimapReader
 from gsi import run_gsi_server
 from gsi.weapon_map import mag_size
 from movement.map_state import strip_map_prefix
+from movement.radar_calib import world_to_radar_frac, world_forward_to_facing_deg
 
 # Pixel jump in a target's aim point (frame to frame) large enough that we
 # treat it as a different target rather than the same one moving/jittering -
@@ -139,9 +140,22 @@ class CS2Bot:
             "ammo_clip": -1,
             "ammo_reserve": -1,
             "weapon_reloading": False,
+            # From GSI player.weapons: True once a PRIMARY weapon (rifle/smg/
+            # shotgun/sniper/mg) is in the loadout - NOT the pistol everyone
+            # always has (counting it would make auto-buy think a rifle round
+            # is already sorted and never fire). Default True so a stale/
+            # absent GSI feed never falsely triggers auto-buy.
+            "has_gun": True,
             # From GSI player_id/map: exact "am I in a match" + current map.
             "gsi_activity": None,   # "playing" | "menu" | "textinput" | None
             "gsi_map": None,        # e.g. "de_dust2", or None outside a match
+            "gsi_mode": None,       # e.g. "deathmatch"/"competitive", or None
+            # Exact world position/facing from GSI's player_position
+            # component (needs the cfg reinstalled + CS2 restarted - see
+            # gamestate_integration_cs2bot.cfg). None until the first packet
+            # with it arrives, or forever if that component isn't enabled.
+            "gsi_pos": None,        # (x, y, z) world coords
+            "gsi_forward": None,    # (x, y, z) view direction, world space
             "health": None,        # from GSI; drives the damage-scan reaction
             "nav_scan": False,     # bot is sweeping to find an unseen attacker
             # Whether RecoilManager has a loaded spray pattern for the
@@ -705,6 +719,11 @@ def detection_process(
     else:
         logger.warning("No keyboard backend available (auto-reload off)")
     last_reload_time = 0.0
+    last_buy_time = 0.0
+    no_gun_since = None  # perf_counter() timestamp since has_gun went False, or None
+    just_respawned = False  # set on the health 0->positive edge below, consumed by auto-buy
+    movement_hold_until = 0.0  # perf_counter() timestamp; movement stays stopped until this passes
+    last_bonus_grab_time = 0.0
     # Last time an enemy was actually visible on screen (any frame, not just
     # while the reload gate itself is checked) - drives the reload grace below.
     last_enemy_seen_time = -1e9   # -inf sentinel: "never seen" doesn't block reload
@@ -1212,6 +1231,76 @@ def detection_process(
                     f"= half of {mag_size(current_weapon)}, reserve {ammo_reserve})"
                 )
 
+        # Auto-buy: on the map (in_match) but GSI says no gun yet (freezetime,
+        # not bought, or a DM respawn without one) - press the buy sequence.
+        # Cooldown lets it retry a few times in case the first press missed
+        # (menu not open yet, no money). Guards:
+        #   1. no_gun_grace_s: has_gun has to stay False for a bit before we
+        #      act on ITS OWN, not just the one frame right after death/
+        #      respawn where GSI briefly reports no weapon before the new
+        #      loadout lands - BUT `just_respawned` (set below, in the
+        #      health-edge block) short-circuits that wait: a confirmed
+        #      respawn is stronger evidence than "still no gun N seconds
+        #      later", so fire on it right away instead of waiting out the
+        #      grace period too (2026-07-21, user: more reliable to hook
+        #      the actual death/respawn event than only poll has_gun).
+        #      This is what actually fixes the Deathmatch false-trigger
+        #      report, not excluding DM outright - DM auto-buy is wanted
+        #      (2026-07-21, user: "не купляє" after DM got excluded here -
+        #      that exclusion overcorrected the original bug report).
+        #   2. Closes with B (not Esc) - user reported Esc sometimes doesn't
+        #      close the buy submenu; B does the same job (re-toggles it
+        #      shut) and is what's already proven to open it.
+        if state.get("has_gun", True):
+            no_gun_since = None
+            just_respawned = False
+            movement_hold_until = 0.0  # bought (or already armed) - no need to keep standing still
+        elif no_gun_since is None:
+            no_gun_since = time.perf_counter()
+        if (
+            config.aim.auto_buy.enabled
+            and keyboard_ctl is not None
+            and activated.is_set()
+            and state.get("gsi_alive")
+            and state.get("in_match", True)
+            and no_gun_since is not None
+            and (just_respawned or time.perf_counter() - no_gun_since >= config.aim.auto_buy.no_gun_grace_s)
+            and time.perf_counter() - last_buy_time >= config.aim.auto_buy.cooldown_s
+        ):
+            last_buy_time = time.perf_counter()
+            just_respawned = False
+            logger.info("No weapon - auto-buying")
+            for key in config.aim.auto_buy.buy_keys:
+                keyboard_ctl.tap(key)
+                time.sleep(config.aim.auto_buy.key_delay_ms / 1000.0)
+            keyboard_ctl.tap("b")
+            time.sleep(config.aim.auto_buy.key_delay_ms / 1000.0)
+            # Weapon slot 1 = primary (not a buy-menu number - this is the
+            # separate "select weapon" keybind, only meaningful once the buy
+            # menu is closed). 2026-07-21, user: kept running around with the
+            # pistol still out after buying - this forces the switch to the
+            # just-bought rifle.
+            keyboard_ctl.tap("1")
+
+        # Deathmatch bonus weapon: press `key` (default drop/G) periodically
+        # to claim it whenever it's active - GSI has no "bonus active right
+        # now" signal and we don't have a reference screenshot to detect the
+        # HUD element reliably yet, so this just presses on an interval
+        # instead. Safe ONLY because Deathmatch specifically disables
+        # actually dropping your current weapon with this key (confirmed by
+        # the user, 2026-07-21) - gated on gsi_mode == "deathmatch" so it
+        # never fires on competitive/casual, where it would drop your gun.
+        if (
+            config.aim.dm_bonus_grab.enabled
+            and keyboard_ctl is not None
+            and activated.is_set()
+            and state.get("in_match", True)
+            and state.get("gsi_mode") == "deathmatch"
+            and time.perf_counter() - last_bonus_grab_time >= config.aim.dm_bonus_grab.interval_s
+        ):
+            last_bonus_grab_time = time.perf_counter()
+            keyboard_ctl.tap(config.aim.dm_bonus_grab.key)
+
         # Minimap: locate the player blip on the radar + read the FOV cone for
         # true facing (drives steering; without it the navigator only guessed
         # heading from motion, which moved erratically).
@@ -1273,7 +1362,13 @@ def detection_process(
         map_source = "none"
         if state.get("gsi_alive") and gsi_activity is not None:
             map_source = "gsi"
-            in_match_raw = (gsi_activity == "playing")
+            # OR with "gsi_map is set": map is a round/match-level field that
+            # stays populated through death/observing (only genuinely absent
+            # in the real menu) - a stronger signal than activity alone.
+            # Needed even with gsi_activity's own sticky-write fix (2026-07-21)
+            # because Deathmatch respawns constantly, so any remaining gap in
+            # activity reporting gets hit far more often than in competitive.
+            in_match_raw = (gsi_activity == "playing") or bool(gsi_map)
             if gsi_map:
                 det_map = strip_map_prefix(gsi_map)
         elif map_detector is not None and radar_crop is not None:
@@ -1319,6 +1414,13 @@ def detection_process(
         # from the new spawn (fixes the bugged "two routes / wrong route after
         # death"). The navigator also self-resets on the respawn position jump;
         # this GSI-based check covers respawns too close to catch by position.
+        # Also arms just_respawned for auto-buy (consumed above) - includes
+        # the very first health reading of the process too (prev_health is
+        # None), so a bot attached mid-round still gets the fast trigger for
+        # its first spawn, not just later ones.
+        if hp is not None and hp > 0 and (prev_health is None or prev_health == 0):
+            just_respawned = True
+            movement_hold_until = time.perf_counter() + config.aim.auto_buy.movement_hold_s
         if hp is not None and prev_health is not None and navigator is not None:
             if (prev_health > 0 and hp == 0) or (prev_health == 0 and hp > 0):
                 navigator.reset()
@@ -1377,10 +1479,31 @@ def detection_process(
         if navigator is not None:
             h_img, w_img = img.shape[:2]
             radar_pos = minimap_reader.to_radar_local(minimap_pos, w_img, h_img)
+            # Prefer GSI's exact world position over the radar-image guess
+            # when it's available, fresh, and this map has calibration -
+            # fixes areas that overlap on the flat 2D radar but are at
+            # different heights (2026-07-21 bug report: dust2 "short" sits
+            # almost directly above CT spawn, so the image-based reader
+            # would sometimes think it was one when it was actually the
+            # other - GSI's position includes Z, no such ambiguity).
+            gsi_pos = state.get("gsi_pos")
+            gsi_fwd = state.get("gsi_forward")
+            gsi_fresh = (time.time() - state.get("gsi_last_update", 0)) < 1.0
+            if gsi_pos is not None and gsi_fresh:
+                gsi_radar_pos = world_to_radar_frac(current_map, gsi_pos[0], gsi_pos[1])
+                if gsi_radar_pos is not None:
+                    radar_pos = gsi_radar_pos
+                    if gsi_fwd is not None:
+                        facing_deg = world_forward_to_facing_deg(gsi_fwd[0], gsi_fwd[1])
             # engaging (with grace) computed above - aim owns the mouse then.
             move_on = movement_activated.is_set()
 
-            if not move_on or engaging or scanning or radar_pos is None or not in_match:
+            # Stand still right after a respawn until the auto-buy sequence
+            # has had time to land (or has_gun confirms it landed early) -
+            # otherwise the bot was already sprinting off mid-purchase
+            # (2026-07-21 user report).
+            buying_hold = time.perf_counter() < movement_hold_until
+            if not move_on or engaging or scanning or radar_pos is None or not in_match or buying_hold:
                 if held_keys:
                     if engaging and was_navigating and config.movement.counter_strafe:
                         _counter_strafe(keyboard_ctl, last_move_keys,
@@ -1389,7 +1512,8 @@ def detection_process(
                 navigator.stop()
                 was_navigating = False
                 nav_state = ("engage" if engaging else ("scan" if scanning
-                             else ("menu" if not in_match else "idle")))
+                             else ("buying" if buying_hold else
+                             ("menu" if not in_match else "idle"))))
             else:
                 cmd = navigator.update(radar_pos, time.perf_counter(), facing_deg=facing_deg)
                 _apply_keys(keyboard_ctl, held_keys, cmd.keys)
@@ -1698,6 +1822,39 @@ def _launch_steam_uri(uri: str) -> None:
     subprocess.Popen(cmd)
 
 
+def _sync_gsi_cfg(config: AppConfig) -> None:
+    """Copy gsi/gamestate_integration_cs2bot.cfg into CS2's own cfg folder
+    whenever it differs from what's deployed there (missing, stale, or never
+    installed) - so editing that file here always actually reaches the game
+    instead of silently going stale (2026-07-21: a 3-days-outdated deployed
+    copy - missing "map" and "player_position" - made two separate GSI-based
+    fixes look broken when the bot side was fine the whole time). CS2 only
+    reads GSI cfgs at startup, so this only helps on the NEXT launch if CS2
+    is already running - logs loudly to make that obvious."""
+    src = os.path.join(os.path.dirname(__file__), "gsi", "gamestate_integration_cs2bot.cfg")
+    cfg_dir = os.path.join(
+        os.path.expanduser(config.cs2_install_dir), "game", "csgo", "cfg")
+    dst = os.path.join(cfg_dir, "gamestate_integration_cs2bot.cfg")
+    try:
+        with open(src, "r", encoding="utf-8") as f:
+            src_text = f.read()
+        dst_text = None
+        if os.path.exists(dst):
+            with open(dst, "r", encoding="utf-8") as f:
+                dst_text = f.read()
+        if src_text == dst_text:
+            return
+        os.makedirs(cfg_dir, exist_ok=True)
+        with open(dst, "w", encoding="utf-8") as f:
+            f.write(src_text)
+        logger.warning(
+            f"GSI cfg was out of date - redeployed to {dst}. "
+            f"If CS2 is already running, RESTART IT (GSI cfgs are only read at startup)."
+        )
+    except Exception as e:
+        logger.warning(f"Could not sync GSI cfg to {dst}: {e}")
+
+
 def _ensure_cs2_running(config: AppConfig) -> None:
     """If the CS2 window isn't found, launch it via Steam and wait for it (up
     to cs2_launch_timeout_s) instead of silently capturing a blank fallback
@@ -1719,7 +1876,11 @@ def _ensure_cs2_running(config: AppConfig) -> None:
     while time.time() < deadline:
         try:
             get_window_rect_safe(config.window_title, config.border_offsets)
-            logger.info("CS2 window found.")
+            logger.info(
+                f"CS2 window found - waiting {config.cs2_launch_settle_s:.0f}s "
+                f"for it to actually finish loading before doing anything."
+            )
+            time.sleep(config.cs2_launch_settle_s)
             return
         except Exception:
             time.sleep(poll_s)
@@ -1733,6 +1894,7 @@ def main() -> int:
     """
     config = create_default_config()
     if sys.platform.startswith("linux"):
+        _sync_gsi_cfg(config)
         _ensure_cs2_running(config)
 
     # Find the CS2 window and derive the actual capture region from it.

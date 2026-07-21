@@ -84,7 +84,17 @@ class MapStateTracker:
                 self._last_launch_time = now
             return decision
 
-        # In a match: accumulate stability toward switching navdata.
+        # In a match: accumulate stability toward switching navdata. The
+        # navmesh-silhouette match score dips below min_score on plenty of
+        # otherwise-correct frames (radar rotates with the player, HUD
+        # overlap, edge noise) - detected_map is None on those, NOT a vote
+        # for the wrong map. Treating None as "reset progress" (2026-07-21
+        # bug: it did) meant a single noisy frame anywhere in the streak
+        # threw away the whole count, so a real, correctly-detected map
+        # switch (visible in the log/overlay as e.g. "MAP: mirage -> nav
+        # dust2") could take forever to actually apply, or never happen.
+        # Only a CONFIDENT vote for a different map resets the candidate;
+        # an ambiguous (None) frame just doesn't add to it.
         if detected_map is not None and detected_map != current_map:
             if detected_map == self._cand_map:
                 self._cand_frames += 1
@@ -93,9 +103,9 @@ class MapStateTracker:
             if self._cand_frames >= self.stable_frames and self.has_navdata(detected_map):
                 decision.should_switch_to = detected_map
                 self._cand_frames = 0
-        else:
-            # Detected map matches what's already active (or unknown this
-            # frame) - no pending candidacy to track.
+        elif detected_map == current_map:
+            # Already on the right navdata - no pending candidacy needed.
             self._cand_map, self._cand_frames = None, 0
+        # else: detected_map is None this frame - leave candidacy as-is.
 
         return decision
