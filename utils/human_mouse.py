@@ -1,14 +1,19 @@
 """Human-like mouse motion wrapper (WindMouse).
 
-Wraps a mouse-control backend so a single LARGE relative move - a camera TURN
-(navigation steering or the damage-scan sweep) - is emitted as a short,
-slightly curved and jittered path via utils.windmouse.wind_mouse instead of one
-rigid teleport-delta. Small moves pass straight through unchanged.
+Wraps a mouse-control backend so a single LARGE relative move - a discrete,
+one-shot camera TURN (currently: the damage-scan "look behind" sweep) - is
+emitted as a short, slightly curved and jittered path via
+utils.windmouse.wind_mouse instead of one rigid teleport-delta. Small moves
+pass straight through unchanged.
 
-Deliberately NOT used for aim tracking: that path is accuracy-critical and
-already smoothed frame-by-frame, so injecting WindMouse wander there would only
-hurt precision. Only non-combat camera motion is routed through here (see
-main.py). Everything other than move_relative (press/release/move/...) is
+Deliberately NOT used for aim tracking (accuracy-critical, already smoothed
+frame-by-frame - WindMouse wander would only hurt precision) NOR for
+navigation steering (2026-07-21: also a frame-by-frame signal, already eased
+by the navigator's own yaw_smooth EMA - routing that through WindMouse too
+meant two independent smoothers fighting the same converging correction,
+which could visibly wobble left/right instead of settling, worst while
+standing still turning in place). Only genuinely one-shot camera gestures
+belong here. Everything other than move_relative (press/release/move/...) is
 delegated straight to the wrapped backend.
 """
 

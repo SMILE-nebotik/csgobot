@@ -14,6 +14,7 @@ FOVMouseMovement.angle_to_mouse x360 calibration as the aimbot, so a degree
 of steering is the same magnitude a degree of aiming would be.
 """
 
+import logging
 import random
 from collections import deque
 from dataclasses import dataclass, field
@@ -22,6 +23,8 @@ from typing import List, Optional, Set, Tuple
 
 from .graph import WaypointGraph
 from .missions import Mission
+
+logger = logging.getLogger("Navigator")
 
 
 @dataclass
@@ -82,6 +85,7 @@ class MapNavigator:
         self._stuck_frames = 0
         self._recover_frames = 0
         self._recover_side = "d"             # alternates each recovery episode
+        self._stuck_episodes = 0             # consecutive recoveries w/o a real route advance
         self._last_stuck_pos: Optional[Tuple[float, float]] = None
         self._wobble_frames_left = 0         # human-walk strafe drift (see _walk_keys)
         self._wobble_key: Optional[str] = None
@@ -90,6 +94,9 @@ class MapNavigator:
         self._turning = False                # turn-in-place hysteresis state
         self._yaw_ema = 0.0                  # smoothed yaw output
         self._last_pos: Optional[Tuple[float, float]] = None  # for teleport detect
+        self._no_progress_frames = 0         # frames since the last real route
+                                              # advance, spans turn AND walk -
+                                              # see _detect_stuck's docstring
 
     # ---- introspection for preview ----
     @property
@@ -165,7 +172,9 @@ class MapNavigator:
         self._yaw_ema = 0.0
         self._stuck_frames = 0
         self._recover_frames = 0
+        self._stuck_episodes = 0
         self._last_stuck_pos = None
+        self._no_progress_frames = 0
         self._last_goal_pt = None
         self._wobble_frames_left = 0
         self._wobble_key = None
@@ -218,6 +227,7 @@ class MapNavigator:
             self._last_goal_pt = goal_pt
             self._route = self.navmesh.path_points(pos, goal_pt) or [goal_pt]
             self._route_i = 0
+            logger.debug(f"new goal '{self._goal_name}' -> {len(self._route)} route points")
             return
 
         # Otherwise use the coarse graph for goal selection (waypoint mode, or
@@ -235,6 +245,7 @@ class MapNavigator:
             names = self.graph.shortest_path(start, goal) if start else [goal]
             self._route = [self.graph.pos(n) for n in (names or [goal])]
         self._route_i = 0
+        logger.debug(f"new goal '{self._goal_name}' -> {len(self._route)} route points")
 
     def _advance_if_reached(self, pos):
         # skip past every point already within reach (navmesh points are dense)
@@ -242,6 +253,8 @@ class MapNavigator:
             tx, ty = self._cur_point()
             if hypot(pos[0] - tx, pos[1] - ty) < self.cfg.waypoint_reach_frac:
                 self._route_i += 1
+                self._stuck_episodes = 0   # real progress - the current path isn't blocked
+                self._no_progress_frames = 0
             else:
                 break
         if self._cur_point() is None:      # finished this route -> new goal
@@ -258,8 +271,23 @@ class MapNavigator:
             return 0, 0.0
         tx, ty = tgt
         dx, dy = tx - pos[0], ty - pos[1]
-        if hypot(dx, dy) < 1e-5:
+        dist = hypot(dx, dy)
+        if dist < 1e-5:
             return 0, 0.0
+        # Steering off a point we're about to reach amplifies ordinary radar-
+        # position noise into huge frame-to-frame angle swings (atan2 of a
+        # near-zero vector) - look ahead to a farther already-computed route
+        # point instead so the direction vector stays long enough to be
+        # numerically stable (this is what was causing the bot to stand
+        # still, camera trembling/staring at a wall right as it approached a
+        # point - unrelated to radar-position source, happens with a normal
+        # minimap too).
+        look_i = self._route_i
+        while dist < self.cfg.steer_min_dist_frac and look_i + 1 < len(self._route):
+            look_i += 1
+            tx, ty = self._route[look_i]
+            dx, dy = tx - pos[0], ty - pos[1]
+            dist = hypot(dx, dy)
         desired = _angle_deg(dx, dy)
         err = _wrap180(desired - heading_deg)      # how far to rotate view
         if abs(err) < self.cfg.steer_deadzone_deg:
@@ -360,6 +388,37 @@ class MapNavigator:
             self._recover_frames -= 1
             return _recover_cmd()
 
+        # Chronic-stuck check: frames since the last REAL route advance,
+        # spanning both "turn" and "navigate" states (unlike _detect_stuck
+        # below, which only counts frames actually spent walking and gets
+        # wiped every time a turn interrupts it - see _reset_stuck). Without
+        # this, a route point that needs an almost-full reversal to face
+        # (e.g. a navmesh point close in 2D radar space but actually behind
+        # geometry/on a different level - dust2 verticality) produces an
+        # infinite turn->walk-a-few-frames->turn-back ping-pong: each walk
+        # burst is short enough to never reach stuck_frames before the next
+        # turn resets it, so the jump-recovery below never fires and the bot
+        # visibly stands there flipping direction forever (2026-07-22, user
+        # log: route_left unchanged for 4+ seconds while cycling turn/navigate
+        # every ~0.6-1s). This is the escape valve: no real progress for long
+        # enough OVERALL, regardless of which sub-state caused it -> force
+        # the same jump+strafe recovery used for a walking stall.
+        self._no_progress_frames += 1
+        if self._no_progress_frames >= self.cfg.chronic_stuck_frames:
+            self._no_progress_frames = 0
+            self._turning = False
+            self._recover_frames = self.cfg.recover_frames
+            self._recover_side = "a" if self._recover_side == "d" else "d"
+            self._stuck_episodes += 1
+            logger.info(f"chronic stuck near '{self._goal_name}' (turn/walk cycling with no "
+                        f"route progress) - recovery episode {self._stuck_episodes}/"
+                        f"{self.cfg.stuck_reroute_after}")
+            if self._stuck_episodes >= self.cfg.stuck_reroute_after:
+                logger.info(f"rerouting - '{self._goal_name}' looked blocked")
+                self.reset_route()
+                self._stuck_episodes = 0
+            return _recover_cmd()
+
         # Prefer true facing (from the FOV cone, smoothed); fall back to motion.
         heading = self._smooth_facing(facing_deg)
         state = "navigate"
@@ -380,8 +439,10 @@ class MapNavigator:
         if self._turning:
             if err < self.cfg.turn_in_place_deg - self.cfg.turn_hysteresis_deg:
                 self._turning = False
+                logger.debug(f"turn-in-place done (err={err:.1f}deg)")
         elif err > self.cfg.turn_in_place_deg:
             self._turning = True
+            logger.debug(f"turn-in-place start (err={err:.1f}deg, heading={heading:.1f})")
         if self._turning:
             # Standing still to rotate is NOT being stuck - reset the stall
             # counter so a jump never fires just because we paused to turn.
@@ -396,5 +457,17 @@ class MapNavigator:
             self._recover_frames = self.cfg.recover_frames
             self._stuck_frames = 0
             self._recover_side = "a" if self._recover_side == "d" else "d"
+            self._stuck_episodes += 1
+            logger.info(f"stuck near '{self._goal_name}' (pos={pos[0]:.3f},{pos[1]:.3f}) - "
+                        f"recovery episode {self._stuck_episodes}/{self.cfg.stuck_reroute_after}")
+            if self._stuck_episodes >= self.cfg.stuck_reroute_after:
+                # Jump+strafe alone hasn't been getting anywhere for several
+                # episodes in a row - the goal/path itself is probably the
+                # problem, not just one bad step. Drop the route so a fresh
+                # goal gets picked once this recovery pass finishes, instead
+                # of walking straight back into the same wall.
+                logger.info(f"rerouting - '{self._goal_name}' looked blocked")
+                self.reset_route()
+                self._stuck_episodes = 0
             return _recover_cmd()
         return NavCommand(keys=self._walk_keys(base_keys, now), yaw=yaw, state=state)

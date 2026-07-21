@@ -235,21 +235,45 @@ class DamageScanConfig:
     comes into view mid-sweep, normal aim takes over instantly. Needs GSI for
     health. Complements audio orientation - whichever spots the threat first.
     """
-    # TEMP disabled (2026-07-20): fights with navigation and rarely finds the
-    # attacker in practice - user reported it works badly. Turn back on once
-    # it's reworked (better trigger condition / doesn't fight movement).
-    enabled: bool = False
+    # Re-enabled 2026-07-21 (backlog #23, "нормально впровадити розворот при
+    # уроні") with the better trigger condition the old TEMP-disabled note
+    # asked for: min_damage below stops it firing on trivial chip/fall
+    # damage that isn't worth a 180 for. The movement-yield mechanism
+    # (nav_scan gates the navigator off entirely during turn+settle, see
+    # main.py) was already structurally sound - it just never got tuned
+    # past that, since it was switched off before anyone could tell.
+    enabled: bool = True
     # A real ~180 turn to look behind, computed from the sensitivity (x360) so
     # it always lands ~turn_degrees regardless of sens - the old fixed
-    # yaw_per_frame*frames only reached ~126 and felt sluggish.
-    turn_degrees: float = 180.0  # how far to spin to check your back
-    turn_frames: int = 10        # frames to complete the turn (fewer = FASTER)
+    # yaw_per_frame*frames only reached ~126 and felt sluggish. Randomized
+    # per-turn (not a fixed 180.0) - a real person snapping around when shot
+    # in the back doesn't measure out an exact 180, and always landing on
+    # the same angle looked robotic (2026-07-21, user).
+    turn_degrees_min: float = 150.0
+    turn_degrees_max: float = 200.0
+    # Frames to complete the turn - fewer = faster. Lowered from 10 (2026-07-21,
+    # user: should snap around quick, like a startled person, not a slow pan).
+    turn_frames: int = 5
     # After turning, hold still this many frames so the detector can actually
     # catch the now-revealed attacker BEFORE navigation resumes - this is what
     # stops the scan and the walker fighting over the camera ("вони борються").
     settle_frames: int = 6
     direction: int = 1          # +1 turn right, -1 left (flip if it feels wrong)
     cooldown_s: float = 1.0     # min gap between sweeps (avoid re-triggering)
+    # Ignore health drops smaller than this (fall damage, grenade splash from
+    # a nade you can SEE land, chip damage) - not worth a full 180 for, and
+    # was spamming the scan on noise instead of real gunfire from an unseen
+    # angle. 2026-07-21, "better trigger condition" per the old disable note.
+    min_damage: int = 12
+    # Consecutive frames a target must stay "engaging" before it's allowed to
+    # cut the sweep short. 2026-07-22: a single-frame false/marginal detection
+    # mid-sweep (fast turn crossing lots of geometry - blood decal, flashbang
+    # smoke, see backlog #17) was aborting the turn at a random halfway point
+    # and immediately handing the camera back to navigation. A real target
+    # stays visible far longer than this, so raising it costs ~1 frame
+    # (~15-20ms) of reaction on a genuine engage while filtering the blips out
+    # entirely.
+    abort_confirm_frames: int = 2
 
 
 @dataclass
@@ -430,6 +454,16 @@ class AimConfig:
     # the excess), under-clicking wastes DPS the gun could actually deliver.
     pistol_tap_interval_ms: float = 120.0
 
+    # R8 revolver - the OPPOSITE of the other pistols: primary fire needs the
+    # button held for a real ~0.2s "hammer charge" before releasing, or the
+    # shot doesn't land properly (tapping it like the other pistols is what
+    # was breaking IT specifically - 2026-07-21, user). r8_charge_ms is a bit
+    # above the documented 0.2s to be reliably safe; r8_cycle_gap_ms is a
+    # short gap after releasing before the next charge is allowed to start,
+    # so it doesn't immediately re-press mid-recoil/recovery.
+    r8_charge_ms: float = 250.0
+    r8_cycle_gap_ms: float = 100.0
+
     # Auto-shoot settings
     auto_shoot: bool = True
 
@@ -570,6 +604,17 @@ class MovementConfig:
     # exactly what cuts corners into walls. Lowered to sit below the p75
     # spacing so a normal step only advances one point at a time.
     waypoint_reach_frac: float = 0.008
+    # Minimum radar-distance to the steering target before _steer() looks
+    # AHEAD to a farther route point instead of the immediate one. 2026-07-22:
+    # root cause of the bot standing still and trembling/staring at a wall -
+    # atan2() of a near-zero vector (target almost reached) is extremely
+    # sensitive to ordinary radar-position noise (~1px quantization even with
+    # a perfectly normal minimap), so the "desired heading" swings wildly
+    # frame to frame right as a point is about to be reached, keeping
+    # turn-in-place's error above its exit threshold forever. Must stay
+    # bigger than waypoint_reach_frac (below that a point counts as reached
+    # and this never even triggers).
+    steer_min_dist_frac: float = 0.03
     walk: bool = False                  # hold shift (walk) instead of run
     # Patrol goal selection: True = pick a RANDOM reachable navmesh area each
     # time (route varies every goal - fixes "only ever walks the same 3
@@ -600,13 +645,45 @@ class MovementConfig:
 
     # --- stuck recovery ---
     stuck_move_frac: float = 0.004      # per-frame move below this = "not moving"
-    stuck_frames: int = 40              # consecutive stuck frames -> recover
+    # Consecutive stuck frames before recovery (jump+strafe) fires. Was 40,
+    # dropped to 12 same day (2026-07-21) to react faster to real stalls -
+    # OVERCORRECTED, started jumping constantly with no real stall (12
+    # frames = ~250-300ms at this bot's 35-50fps, way inside normal noise:
+    # a brief pause turning a corner, or waiting on a navmesh point
+    # transition, isn't "stuck"). Settled at 30 (~700-750ms) - still
+    # noticeably faster than the original 40, but past a lone hiccup frame.
+    # `stuck_reroute_after` (below) is what actually needed to be aggressive
+    # - it's fine at 1, this is the one that was too sensitive.
+    stuck_frames: int = 30
     recover_frames: int = 15            # frames of jump+strafe to peel off
     recover_jump: bool = True           # add jump (space) to recovery - a jump
                                         # frees the bot far more often than
                                         # strafing alone ("вирішується пробілом").
                                         # Only fires on a GENUINE stall while
                                         # walking forward (not on turns/timer).
+    # If jump+strafe recovery fires this many times in a row WITHOUT a real
+    # route advance in between, the current goal/path is probably genuinely
+    # blocked (bad navmesh edge, a ledge, geometry the jump can't clear) -
+    # stop retrying the same route and pick a fresh goal instead (2026-07-21,
+    # user: "щоб не втикати в стіну поки його не вб'ють" - don't keep
+    # headbutting the same wall until killed). Reset to 0 on any real advance.
+    # Lowered to 1 (was 2, same follow-up message): reroute on the FIRST
+    # stuck episode, no "second chance" on the same path - "краще декілька
+    # разів міняти зря ніж не буде міняти коли треба" (better to reroute
+    # needlessly a few times than fail to when it actually matters).
+    stuck_reroute_after: int = 1
+    # Frames since the last REAL route advance before forcing jump+strafe
+    # recovery, counted across BOTH "turn" and "navigate" states (unlike
+    # stuck_frames above, which only counts frames spent actually walking and
+    # gets wiped every time a turn-in-place interrupts it). 2026-07-22: fixes
+    # an infinite turn<->walk-a-few-frames<->turn-back ping-pong near a route
+    # point that needs an almost-full reversal to face (2D-radar-close but
+    # actually blocked/behind geometry) - each walk burst was too short to
+    # ever reach stuck_frames before the next turn reset it, so the jump
+    # recovery never fired. ~100 frames (~1.5-2s @ 50-70fps) comfortably
+    # survives ONE normal turn-then-walk cycle but catches a second cycle in
+    # a row with zero route progress.
+    chronic_stuck_frames: int = 100
 
     # --- combat handoff ---
     counter_strafe: bool = True         # tap opposite key to stop dead before shooting
@@ -617,6 +694,16 @@ class MovementConfig:
     # through a curved/jittered WindMouse path instead of one rigid delta. Aim
     # tracking is intentionally left precise (not humanized).
     humanize_mouse: bool = True
+    # Below this many mouse units, a nav turn is sent as one raw instant
+    # delta instead of a WindMouse curve (not worth curving a tiny nudge).
+    # 2026-07-21: lowered from HumanMouse's old hardcoded 120 - most normal
+    # per-frame steering corrections while already walking/turning fall
+    # under 120, so they were bypassing humanization entirely and only the
+    # big turn-in-place corrections got the human curve - a visible mix of
+    # "sometimes curvy, sometimes instant-snap" instead of consistently
+    # human. Aim is untouched either way (separate path, see humanize_mouse).
+    human_mouse_min_dist: float = 60.0
+    human_mouse_max_substeps: int = 14
     # Human-like WALK drift: while walking straight toward a waypoint (never
     # during turn-in-place/recover/kickstart, and NEVER touching the mouse -
     # aim stays exactly as precise), occasionally strafe a few frames to one
@@ -779,6 +866,15 @@ class AppConfig:
     # "player_position", made 2 separate fixes look like they didn't work).
     cs2_install_dir: str = "~/.local/share/Steam/steamapps/common/Counter-Strike Global Offensive"
 
+    # GUI checkbox "Показувати всі логи (debug)" (backlog #18). False = only
+    # INFO+ (bot activated/deactivated, shots started/stopped, map switches,
+    # auto-buy, etc - normal signal). True = DEBUG too - every per-frame
+    # navigation state, target-selection reasoning, map-detect candidacy,
+    # aim math breakdown. Propagated to the detection/grab/preview
+    # subprocesses via the CS2BOT_DEBUG env var (main.py) since they're
+    # separate forkserver-spawned processes, not inherited memory.
+    debug_logging: bool = False
+
     # Auto-launch CS2 via Steam if the window isn't found at startup
     # (main.py::_ensure_cs2_running, Linux only). cs2_launch_timeout_s = max
     # total wait for the window to appear; cs2_launch_poll_s = gap between
@@ -932,5 +1028,7 @@ def _apply_gui_overrides(config: AppConfig) -> None:
         config.auto_activate_all = bool(data["auto_activate_all"])
     if "auto_buy_enabled" in data:
         config.aim.auto_buy.enabled = bool(data["auto_buy_enabled"])
+    if "debug_logging" in data:
+        config.debug_logging = bool(data["debug_logging"])
     from presets import apply_preset
     apply_preset(config.aim, data.get("aggression", "medium"))

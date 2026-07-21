@@ -22,6 +22,7 @@ from typing import Optional, Tuple
 from .weapon_map import gsi_weapon_to_name
 
 logger = logging.getLogger("GSI")
+_missing_pos_logged = False  # one-shot diagnostic flag, see parse_player_position
 
 
 def parse_active_weapon(payload: dict) -> Optional[Tuple[str, int, int, bool]]:
@@ -108,6 +109,19 @@ def parse_player_position(payload: dict) -> Optional[Tuple[float, float, float, 
     pos_s = player.get("position")
     fwd_s = player.get("forward")
     if not pos_s or not fwd_s:
+        # Diagnostic (2026-07-22): player_position is enabled in the cfg and
+        # GSI is otherwise alive (map/activity/weapons all flowing), but
+        # position/forward never showed up - one-shot dump of what CS2
+        # ACTUALLY sent under "player" so we can see whether the field is
+        # missing, renamed, or nested differently than expected instead of
+        # guessing blind.
+        global _missing_pos_logged
+        if not _missing_pos_logged:
+            _missing_pos_logged = True
+            logger.warning(
+                f"player_position expected but missing - player dict keys: "
+                f"{sorted(player.keys())}"
+            )
         return None
     try:
         x, y, z = (float(v) for v in pos_s.split(","))

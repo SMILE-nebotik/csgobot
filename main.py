@@ -1,12 +1,12 @@
 """
-CS2 Aimbot entry point
+CS2 AI START
 
-Architecture: [Grab Process] --shared memory--> [Detection Process] --queue--> [Preview Process]
 """
 
 import logging
 import multiprocessing
 import os
+import random
 import shutil
 import signal
 import subprocess
@@ -68,9 +68,12 @@ WEAPON_CYCLE = [
 # noticed the bot was landing "gorgeous" pistol headshots but way slower
 # than it should). cz75 excluded - it's CS2's one actually full-auto pistol
 # and already has its own recoil pattern, so the hold-based path is correct
-# for it.
+# for it. r8 excluded too (2026-07-21, user) - it's the OPPOSITE of the
+# other pistols: primary fire needs the button HELD ~0.2s (hammer charge)
+# before releasing, tapping it instantly is what breaks IT specifically.
+# Has its own branch (see r8_charge_start below).
 PISTOL_TAP_WEAPONS = {
-    "glock", "p2000", "usp", "p250", "fiveseven", "tec9", "deagle", "elite", "r8",
+    "glock", "p2000", "usp", "p250", "fiveseven", "tec9", "deagle", "elite",
 }
 
 # Opposite movement key, for counter-strafing (tap the opposite of the
@@ -103,9 +106,13 @@ def _counter_strafe(keyboard_ctl, moving_keys: set, hold_ms: float) -> None:
             keyboard_ctl.tap(opp, hold_ms=hold_ms)
 
 
-# Logging setup
+# Logging setup. Level comes from CS2BOT_DEBUG (set in main() below, before
+# any subprocess spawns) rather than directly from config here - this module
+# gets freshly re-imported in each forkserver-spawned subprocess (detection/
+# grab/preview), which don't share the parent's already-loaded config object,
+# but DO inherit its environment - see AppConfig.debug_logging.
 logging.basicConfig(
-    level=logging.INFO,
+    level=logging.DEBUG if os.environ.get("CS2BOT_DEBUG") == "1" else logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("CS2Bot")
@@ -716,7 +723,10 @@ def detection_process(
     # Human-like wrapper for NON-COMBAT camera turns (navigation + damage-scan
     # sweep). Aim uses the raw `mouse` (accuracy-critical); nav/scan use this.
     from utils.human_mouse import HumanMouse
-    human_mouse = HumanMouse(mouse, enabled=config.movement.humanize_mouse)
+    human_mouse = HumanMouse(
+        mouse, enabled=config.movement.humanize_mouse,
+        min_dist=config.movement.human_mouse_min_dist,
+        max_substeps=config.movement.human_mouse_max_substeps)
 
     # Keyboard control for auto-reload (and, later, movement). Optional: if
     # it can't init (no X display / missing Xlib), auto-reload just stays off
@@ -743,15 +753,16 @@ def detection_process(
 
     # Damage-scan state: sweep the view to find an unseen attacker on a GSI
     # health drop (see AimConfig.damage_scan). The per-frame yaw is derived
-    # from the sensitivity so the whole sweep lands ~turn_degrees.
+    # from the sensitivity so the whole sweep lands ~turn_degrees - computed
+    # fresh each trigger (not once at startup) since the angle is randomized
+    # per-turn now, not a fixed constant.
     prev_health = None
     scan_frames_left = 0
     scan_settle_left = 0
     last_scan_time = 0.0
+    scan_yaw_per_frame = 0
+    scan_abort_confirm = 0  # consecutive "engaging" frames seen mid-scan (see below)
     _ds = config.aim.damage_scan
-    scan_yaw_per_frame = int(
-        _ds.turn_degrees / 360.0 * config.fov.x360 / max(1, _ds.turn_frames)
-    ) * _ds.direction
     # Engage grace: keep aim in full control of the mouse for a few frames
     # after a target blinks out, so movement can't steal the camera mid-fight.
     engage_grace_left = 0
@@ -905,6 +916,8 @@ def detection_process(
     shot_burst_start = None  # perf_counter() when the current trigger-hold began
     burst_pause_until = None  # perf_counter() deadline of a forced burst_fire_ms cooldown
     last_pistol_tap_time = -1e9  # -inf sentinel: first pistol shot isn't delayed
+    r8_charge_start = None       # perf_counter() since the button was pressed, or None if not charging
+    r8_last_shot_time = -1e9     # -inf sentinel: first r8 shot isn't delayed by the cycle gap
 
     while not stop_event.is_set():
         img = frame_buf.read(timeout=0.01)
@@ -1115,8 +1128,46 @@ def detection_process(
                 if config.aim.auto_shoot:
                     now = time.perf_counter()
                     is_pistol = current_weapon in PISTOL_TAP_WEAPONS
+                    is_r8 = current_weapon == "r8"
 
-                    if is_pistol:
+                    if is_r8:
+                        # Opposite of the other pistols: HOLD for r8_charge_ms
+                        # (hammer charge) then release to actually fire - see
+                        # PISTOL_TAP_WEAPONS comment above. Non-blocking (no
+                        # time.sleep - tracked across frames via r8_charge_start,
+                        # same reasoning as the pending_weapon_select_at timer).
+                        start_threshold = max(config.aim.dead_zone, config.aim.shoot_start_distance)
+                        release_threshold = max(start_threshold, config.aim.shoot_release_distance)
+                        active_threshold = release_threshold if is_shooting else start_threshold
+                        if aim_result.pixel_distance <= active_threshold:
+                            should_shoot = (
+                                (target.is_head and target.confidence >= config.aim.head_confidence)
+                                or (not target.is_head and target.confidence >= config.aim.body_confidence)
+                            )
+                            if should_shoot:
+                                if not is_shooting:
+                                    is_shooting = True
+                                    logger.info(f"Started shooting (r8 charge)! Target: {'HEAD' if target.is_head else 'BODY'}, confidence={target.confidence:.2f}")
+                                if r8_charge_start is None:
+                                    if now - r8_last_shot_time >= config.aim.r8_cycle_gap_ms / 1000.0:
+                                        mouse.press()
+                                        r8_charge_start = now
+                                elif now - r8_charge_start >= config.aim.r8_charge_ms / 1000.0:
+                                    mouse.release()
+                                    r8_last_shot_time = now
+                                    r8_charge_start = None
+                            else:
+                                is_shooting = False
+                                if r8_charge_start is not None:
+                                    mouse.release()
+                                    r8_charge_start = None
+                        else:
+                            is_shooting = False
+                            if r8_charge_start is not None:
+                                mouse.release()
+                                r8_charge_start = None
+                            logger.info(f"Stopped shooting (target too far: {aim_result.pixel_distance:.1f}px)")
+                    elif is_pistol:
                         # Semi-auto: press+release cycling at
                         # pistol_tap_interval_ms - see PISTOL_TAP_WEAPONS
                         # comment. No burst-hold/pause concept here, each
@@ -1192,6 +1243,7 @@ def detection_process(
                     if is_shooting:
                         mouse.release()
                         is_shooting = False
+                        r8_charge_start = None
                         logger.info("Stopped shooting (auto-shoot disabled)")
 
                 # draw aim point on preview (only valid when we have a target)
@@ -1218,6 +1270,7 @@ def detection_process(
             if is_shooting:
                 mouse.release()
                 is_shooting = False
+                r8_charge_start = None
                 logger.info("Stopped shooting (target lost)")
 
         # Track when the current trigger-hold started (for tap_burst_ms)
@@ -1484,22 +1537,50 @@ def detection_process(
             now_s = time.perf_counter()
             if (activated.is_set() and not engaging and hp is not None
                     and prev_health is not None
-                    and 0 < hp < prev_health
+                    and 0 < hp <= prev_health - config.aim.damage_scan.min_damage
                     and scan_frames_left == 0 and scan_settle_left == 0
                     and now_s - last_scan_time >= config.aim.damage_scan.cooldown_s):
                 scan_frames_left = config.aim.damage_scan.turn_frames
                 last_scan_time = now_s
+                _turn_deg = random.uniform(config.aim.damage_scan.turn_degrees_min,
+                                            config.aim.damage_scan.turn_degrees_max)
+                scan_yaw_per_frame = int(
+                    _turn_deg / 360.0 * config.fov.x360 / max(1, config.aim.damage_scan.turn_frames)
+                ) * config.aim.damage_scan.direction
                 logger.info(f"Damage {prev_health}->{hp}, no enemy visible - "
-                            f"turning {config.aim.damage_scan.turn_degrees:.0f} to look")
+                            f"turning {_turn_deg:.0f} to look")
         if hp is not None:
             prev_health = hp
         # Turn phase: spin ~turn_degrees over turn_frames (humanized). Aborts
-        # instantly if a target appears (aim already engaged it this frame).
+        # once a target has been confirmed for abort_confirm_frames CONSECUTIVE
+        # frames, not a single one - a fast 150-200deg sweep crosses a lot of
+        # geometry, and target_selector locking onto a one-frame false/marginal
+        # detection mid-sweep (blood decal, flashbang smoke - see backlog #17)
+        # used to cut the turn short at a random point ("на половину повернулося"
+        # - user report, 2026-07-22) and hand the camera straight back to
+        # navigation. A REAL target stays visible for many frames, so this
+        # costs it only ~1 extra frame (~15-20ms) of reaction time while
+        # filtering out a one-frame blip entirely. Disengaging (activation
+        # toggled off) still aborts instantly - no reason to debounce that.
         if scan_frames_left > 0:
-            if engaging or not activated.is_set():
-                scan_frames_left = 0        # found them / disengaged
+            if not activated.is_set():
+                scan_frames_left = 0
                 scan_settle_left = 0
+                scan_abort_confirm = 0
+            elif engaging:
+                scan_abort_confirm += 1
+                if scan_abort_confirm >= config.aim.damage_scan.abort_confirm_frames:
+                    scan_frames_left = 0    # confirmed - really found them
+                    scan_settle_left = 0
+                    scan_abort_confirm = 0
+                else:
+                    human_mouse.move_relative(scan_yaw_per_frame, 0)
+                    scan_frames_left -= 1
+                    scanning = True
+                    if scan_frames_left == 0:
+                        scan_settle_left = config.aim.damage_scan.settle_frames
             else:
+                scan_abort_confirm = 0
                 human_mouse.move_relative(scan_yaw_per_frame, 0)
                 scan_frames_left -= 1
                 scanning = True
@@ -1507,11 +1588,22 @@ def detection_process(
                     scan_settle_left = config.aim.damage_scan.settle_frames
         # Settle phase: hold still (no mouse, movement stays yielded) so the
         # detector can lock the revealed enemy before walking resumes - this is
-        # what stops the scan<->navigate tug-of-war.
+        # what stops the scan<->navigate tug-of-war. Same debounce as the turn
+        # phase, for the same reason.
         elif scan_settle_left > 0:
-            if engaging or not activated.is_set():
+            if not activated.is_set():
                 scan_settle_left = 0
+                scan_abort_confirm = 0
+            elif engaging:
+                scan_abort_confirm += 1
+                if scan_abort_confirm >= config.aim.damage_scan.abort_confirm_frames:
+                    scan_settle_left = 0
+                    scan_abort_confirm = 0
+                else:
+                    scan_settle_left -= 1
+                    scanning = True
             else:
+                scan_abort_confirm = 0
                 scan_settle_left -= 1
                 scanning = True
         state_writes["nav_scan"] = scanning
@@ -1546,6 +1638,11 @@ def detection_process(
                     radar_pos = gsi_radar_pos
                     if gsi_fwd is not None:
                         facing_deg = world_forward_to_facing_deg(gsi_fwd[0], gsi_fwd[1])
+                    logger.debug(f"POS source=GSI map={current_map} radar_pos={radar_pos} facing={facing_deg}")
+                else:
+                    logger.debug(f"POS source=image (GSI fresh but no calib for map={current_map}) radar_pos={radar_pos}")
+            else:
+                logger.debug(f"POS source=image (gsi_pos={gsi_pos is not None} fresh={gsi_fresh}) radar_pos={radar_pos}")
             # engaging (with grace) computed above - aim owns the mouse then.
             move_on = movement_activated.is_set()
 
@@ -1556,7 +1653,13 @@ def detection_process(
             buying_hold = time.perf_counter() < movement_hold_until
             if not move_on or engaging or scanning or radar_pos is None or not in_match or buying_hold:
                 if held_keys:
-                    if engaging and was_navigating and config.movement.counter_strafe:
+                    # Counter-strafe on the walk->scan transition too, not just
+                    # walk->engage: releasing WASD alone doesn't stop CS2's
+                    # movement momentum, so without this the bot visibly kept
+                    # sliding forward while the camera spun around for a damage
+                    # scan (2026-07-21, user: "хотьба повинна відключатися як
+                    # при стрільбі" - it wasn't, only combat got the dead-stop).
+                    if (engaging or scanning) and was_navigating and config.movement.counter_strafe:
                         _counter_strafe(keyboard_ctl, last_move_keys,
                                         config.movement.counter_strafe_ms)
                     _release_all_keys(keyboard_ctl, held_keys)
@@ -1569,7 +1672,20 @@ def detection_process(
                 cmd = navigator.update(radar_pos, time.perf_counter(), facing_deg=facing_deg)
                 _apply_keys(keyboard_ctl, held_keys, cmd.keys)
                 if cmd.yaw:
-                    human_mouse.move_relative(int(cmd.yaw), 0)
+                    # RAW mouse, not human_mouse - this is a per-frame CONVERGENCE
+                    # signal (steer toward the route point, re-evaluated every
+                    # frame), already eased by the navigator's own yaw_smooth EMA.
+                    # Routing that through WindMouse too (2026-07-21 regression:
+                    # lowering human_mouse_min_dist made this fire on most normal
+                    # steering corrections, not just big ones) means two
+                    # independent smoothers fighting the same signal - WindMouse's
+                    # per-call random wind doesn't know about previous frames, so
+                    # a should-be-converging correction could wobble left/right
+                    # instead, most visible standing still mid turn-in-place
+                    # (report: "стоїть на місці і крутить камеру то вправо то
+                    # вліво"). human_mouse stays in use for the damage-scan sweep
+                    # (a real one-shot gesture, not a continuous loop).
+                    mouse.move_relative(int(cmd.yaw), 0)
                 last_move_keys = set(cmd.keys) & set(_OPPOSITE_KEY)
                 was_navigating = True
                 nav_state = cmd.state
@@ -1579,6 +1695,12 @@ def detection_process(
         state_writes["nav_state"] = nav_state
         state_writes["nav_target"] = nav_target
         state_writes["nav_route"] = nav_route
+        if navigator is not None:
+            logger.debug(
+                f"NAV state={nav_state} target={nav_target} pos={radar_pos} "
+                f"keys={sorted(held_keys)} stuck_ep={navigator._stuck_episodes} "
+                f"route_left={len(nav_route) if nav_route else 0}"
+            )
 
         # Update FPS
         current_fps = fps()
@@ -1944,6 +2066,13 @@ def main() -> int:
     - edit AimConfig/FOVConfig/DetectorConfig/AppConfig there, not here.
     """
     config = create_default_config()
+    # Must happen before any multiprocessing.Process(...).start() below - the
+    # subprocesses are forkserver-spawned (fresh interpreter, re-imports this
+    # module) rather than fork-inherited, so they only pick up the level via
+    # this env var (set here) hitting the module-level basicConfig above when
+    # they start, not via any live object handed to them.
+    os.environ["CS2BOT_DEBUG"] = "1" if config.debug_logging else "0"
+    logging.getLogger().setLevel(logging.DEBUG if config.debug_logging else logging.INFO)
     if sys.platform.startswith("linux"):
         _sync_gsi_cfg(config)
         _ensure_cs2_running(config)

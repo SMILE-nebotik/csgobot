@@ -1,13 +1,3 @@
-"""cs2bot control panel. Run: python gui.py
-
-Picks model/game mode/preview, saves the choice to gui_config.json
-(config.py::create_default_config() applies it), and starts/stops the bot
-as a child process via QProcess. No map picker: the bot auto-detects the
-map in-game (MapStateTracker), and auto-launch uses one shared recorded
-click list (movement/maps/launch_clicks.txt, ctrl+k in-game) - nothing to
-configure here.
-"""
-
 import glob
 import os
 import subprocess
@@ -26,11 +16,6 @@ from presets import AGGRESSION_PRESETS, PRESET_LABELS
 
 ROOT = Path(__file__).resolve().parent
 MAPS_DIR = ROOT / "movement" / "maps"
-# (label, mission) - "Місія" (patrol/rush_a/rush_b/hunt) was the internal
-# movement-strategy naming, meaningless at a glance. Users think in terms of
-# game modes instead, so the GUI shows those; DM maps to the patrol
-# strategy (a good fit for it). 5v5/2v2 aren't wired up to anything mission-
-# specific yet - placeholders, disabled in the dropdown (2026-07-21).
 GAME_MODES = [
     ("DM", "patrol"),
     ("5v5 (в розробці)", "rush_a"),
@@ -145,6 +130,14 @@ class MainWindow(QMainWindow):
         self.auto_buy_box.setChecked(cur.aim.auto_buy.enabled)
         form.addWidget(self.auto_buy_box)
 
+        self.debug_box = QCheckBox("Показувати всі логи (debug)")
+        self.debug_box.setChecked(cur.debug_logging)
+        self.debug_box.setToolTip(
+            "Вимкнено - тільки базові логи (активація, постріли, купівля,\n"
+            "зміна карти). Увімкнено - геть усе: навігація щокадру, чому\n"
+            "обрано ту чи іншу ціль, детекція карти і т.д. - для дебагу.")
+        form.addWidget(self.debug_box)
+
         self.click_hint = QLabel()
         self.click_hint.setWordWrap(True)
         form.addWidget(self.click_hint)
@@ -211,13 +204,15 @@ class MainWindow(QMainWindow):
             "preview_enabled": self.preview_box.isChecked(),
             "auto_activate_all": self.auto_activate_box.isChecked(),
             "auto_buy_enabled": self.auto_buy_box.isChecked(),
+            "debug_logging": self.debug_box.isChecked(),
             "aggression": self.aggression_box.currentData(),
         }
         botconfig.GUI_CONFIG_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
     def _toggle_inputs(self, enabled: bool) -> None:
         for w in (self.model_box, self.mode_box, self.preview_box,
-                  self.auto_activate_box, self.auto_buy_box, self.aggression_box):
+                  self.auto_activate_box, self.auto_buy_box, self.debug_box,
+                  self.aggression_box):
             w.setEnabled(enabled)
 
     def _play(self) -> None:
