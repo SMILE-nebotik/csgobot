@@ -194,6 +194,8 @@ runs/
 *.pt
 *.onnx
 *.engine
+# Cached model metadata - rebuilt from whatever weights are present locally
+.model_index.json
 
 # Waypoint-graph calibration dumps (from the record-waypoint hotkey)
 movement/maps/*_recorded.txt

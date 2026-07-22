@@ -45,7 +45,7 @@ def export_model(weights_path: str, imgsz):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Export YOLOv8 to ONNX")
-    parser.add_argument("--weights", type=str, default="../yolov8/cs2_yolov8m_640_augmented_v4.pt", help="Path to .pt weights file")
+    parser.add_argument("--weights", type=str, default="../vision/yolov8/cs2_yolov8m_640_augmented_v4.pt", help="Path to .pt weights file")
     parser.add_argument("--imgsz", type=str, default="640",
                          help="Fixed input shape: a single number for square (640/960/1280), "
                               "or 'H,W' for rectangular matching your screen (e.g. 1088,1920 "

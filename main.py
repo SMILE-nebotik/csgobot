@@ -38,7 +38,7 @@ from utils.shared_frame import (
     unlink_shared_frame_handle,
 )
 
-from detectors import YOLOv8Detector
+from vision.detectors import YOLOv8Detector
 from aiming import FOVMouseMovement, TargetSelector, RecoilManager
 from aiming.one_euro_filter import OneEuroFilter2D
 from aiming.minimap import MinimapReader
@@ -61,17 +61,11 @@ WEAPON_CYCLE = [
     "sg553", "ump45",
 ]
 
-# Semi-auto pistols: holding the mouse button down only fires ONE shot (no
-# repeat), unlike rifles/SMGs - the burst-hold logic below wastes the whole
-# burst_fire_ms window doing nothing after that first shot. These need rapid
-# press+release cycling instead (see is_pistol branch, 2026-07-21 - user
-# noticed the bot was landing "gorgeous" pistol headshots but way slower
-# than it should). cz75 excluded - it's CS2's one actually full-auto pistol
-# and already has its own recoil pattern, so the hold-based path is correct
-# for it. r8 excluded too (2026-07-21, user) - it's the OPPOSITE of the
-# other pistols: primary fire needs the button HELD ~0.2s (hammer charge)
-# before releasing, tapping it instantly is what breaks IT specifically.
-# Has its own branch (see r8_charge_start below).
+# Semi-auto pistols fire once per mouse-hold - need rapid press+release
+# cycling instead of the burst-hold logic (see is_pistol branch). cz75
+# excluded (CS2's one full-auto pistol, uses the hold-based path). r8
+# excluded too - needs the button HELD ~0.2s before releasing, opposite of
+# the others (see r8_charge_start below).
 PISTOL_TAP_WEAPONS = {
     "glock", "p2000", "usp", "p250", "fiveseven", "tec9", "deagle", "elite",
 }
@@ -106,11 +100,9 @@ def _counter_strafe(keyboard_ctl, moving_keys: set, hold_ms: float) -> None:
             keyboard_ctl.tap(opp, hold_ms=hold_ms)
 
 
-# Logging setup. Level comes from CS2BOT_DEBUG (set in main() below, before
-# any subprocess spawns) rather than directly from config here - this module
-# gets freshly re-imported in each forkserver-spawned subprocess (detection/
-# grab/preview), which don't share the parent's already-loaded config object,
-# but DO inherit its environment - see AppConfig.debug_logging.
+# Level comes from CS2BOT_DEBUG (set in main() before subprocess spawns) -
+# forkserver children re-import this module fresh and don't share the
+# parent's config object, but do inherit its environment.
 logging.basicConfig(
     level=logging.DEBUG if os.environ.get("CS2BOT_DEBUG") == "1" else logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -159,20 +151,17 @@ class CS2Bot:
             "ammo_clip": -1,
             "ammo_reserve": -1,
             "weapon_reloading": False,
-            # From GSI player.weapons: True once a PRIMARY weapon (rifle/smg/
-            # shotgun/sniper/mg) is in the loadout - NOT the pistol everyone
-            # always has (counting it would make auto-buy think a rifle round
-            # is already sorted and never fire). Default True so a stale/
-            # absent GSI feed never falsely triggers auto-buy.
+            # True once a PRIMARY weapon (rifle/smg/shotgun/sniper/mg) is in
+            # the loadout - not the always-present pistol. Default True so a
+            # stale/absent GSI feed never falsely triggers auto-buy.
             "has_gun": True,
-            # From GSI player_id/map: exact "am I in a match" + current map.
+            # Exact "am I in a match" + current map, from GSI.
             "gsi_activity": None,   # "playing" | "menu" | "textinput" | None
             "gsi_map": None,        # e.g. "de_dust2", or None outside a match
             "gsi_mode": None,       # e.g. "deathmatch"/"competitive", or None
             # Exact world position/facing from GSI's player_position
-            # component (needs the cfg reinstalled + CS2 restarted - see
-            # gamestate_integration_cs2bot.cfg). None until the first packet
-            # with it arrives, or forever if that component isn't enabled.
+            # component (needs the cfg installed + CS2 restarted). None if
+            # that component isn't enabled.
             "gsi_pos": None,        # (x, y, z) world coords
             "gsi_forward": None,    # (x, y, z) view direction, world space
             "health": None,        # from GSI; drives the damage-scan reaction
@@ -196,10 +185,8 @@ class CS2Bot:
             # Auto map detection (movement/map_detector.py).
             "current_map": config.movement.map_name,  # active navdata map
             "detected_map": None,   # last radar match (or None = unknown)
-            # Default True (not False): if auto_map/map_tracker is off, this
-            # never gets updated - defaulting to False would then permanently
-            # block aim/movement below. True = "assume in a match" when
-            # there's no signal, matching MapStateTracker's own philosophy.
+            # Default True: if auto_map/map_tracker is off this never
+            # updates - False would then permanently block aim/movement.
             "in_match": True,
             "learn_map": False,     # hotkey request: save current radar as sig
             "launching": False,     # auto-launch in progress / armed
@@ -609,12 +596,8 @@ def detection_process(
         stop_event.set()
         return
 
-    # Initialize aiming components.
-    # fov_mouse is built from the full game window - its focal length/center
-    # math assumes the frame it's given spans the full rendered FOV. The
-    # detector/target_selector instead work on whatever is actually
-    # captured (config.capture_region), which may be a smaller ROI centered
-    # inside that window - see the offset_x/offset_y translation below.
+    # fov_mouse spans the full game window; detector/target_selector use the
+    # (possibly smaller) capture_region ROI - see offset_x/offset_y below.
     fov_mouse = FOVMouseMovement(
         screen=config.game_window_region,
         fov=config.fov,
@@ -625,9 +608,7 @@ def detection_process(
         screen=config.capture_region,
     )
 
-    # Recoil compensation - patterns are loaded unconditionally (cheap), but
-    # actually applied only when config.aim.recoil.enabled and a weapon is
-    # selected via the cycle_weapon hotkey (shared_state["weapon"]).
+    # Patterns load unconditionally; applied only when recoil.enabled and a weapon is set.
     recoil_manager = RecoilManager(patterns_dir=config.aim.recoil.patterns_dir)
     for weapon_name in WEAPON_CYCLE:
         if weapon_name != "none":
@@ -642,8 +623,7 @@ def detection_process(
     )
     last_aim_point = None
 
-    # Minimap reader (Phase 6 - locates the player blip on the radar; no
-    # movement yet). Reads from the same captured frame the detector uses.
+    # Locates the player blip on the radar; reads the same captured frame as the detector.
     minimap_reader = None
     if config.minimap.enabled:
         minimap_reader = MinimapReader(
@@ -662,21 +642,13 @@ def detection_process(
             track_max_jump_frac=config.minimap.track_max_jump_frac,
         )
 
-    # Constant translation from capture_region-local coordinates to
-    # game_window_region-local coordinates. Computed from the actual
-    # top-left corners (both are absolute screen coords) so it stays exact
-    # even after each region is independently rounded to a multiple of 32.
+    # capture_region -> game_window_region offset, from absolute top-left corners.
     offset_x = config.capture_region.left - config.game_window_region.left
     offset_y = config.capture_region.top - config.game_window_region.top
 
-    # Safety clamp: since the ROI is centered on the window, every one of
-    # its corners is equidistant from the crosshair - so no genuine
-    # detection inside it can ever produce an angular offset bigger than
-    # what its own half-width/half-height correspond to. A proposed move
-    # larger than that is geometrically impossible from a real detection
-    # (a target-switch/false-detection glitch when many targets are on
-    # screen, most likely) and gets clamped instead of sent to the mouse
-    # at full strength.
+    # Clamp: a move bigger than the ROI's own half-width/half-height is
+    # geometrically impossible from a real detection - clamp instead of
+    # sending it to the mouse at full strength.
     max_angle_x, _ = fov_mouse.screen_to_angle(
         offset_x + config.capture_region.width, offset_y + config.capture_region.height / 2
     )
@@ -688,13 +660,8 @@ def detection_process(
     max_mouse_x *= 1.5  # headroom for smoothing/correction_poly scaling
     max_mouse_y *= 1.5
 
-    # Initialize mouse control (auto-detect best available).
-    # xtest_relative first: unlike pynput/pyautogui (which read the
-    # absolute cursor position and warp to a new absolute position - a
-    # move that the X server clamps at screen edges, silently eating
-    # moves in whichever direction is already pinned), it injects a
-    # genuinely relative XTest motion event that a raw-input game reads
-    # correctly regardless of where the cursor position saturates.
+    # xtest_relative preferred: injects a real relative motion event, unlike
+    # pynput/pyautogui which warp an absolute position that clamps at screen edges.
     mouse_backend = None
     from controls.mouse import list_mouse_controls
     available = list_mouse_controls()
@@ -728,9 +695,7 @@ def detection_process(
         min_dist=config.movement.human_mouse_min_dist,
         max_substeps=config.movement.human_mouse_max_substeps)
 
-    # Keyboard control for auto-reload (and, later, movement). Optional: if
-    # it can't init (no X display / missing Xlib), auto-reload just stays off
-    # instead of taking the bot down.
+    # Optional: if init fails (no X display/Xlib), auto-reload just stays off.
     keyboard_ctl = None
     if "xtest" in list_keyboard_controls():
         try:
@@ -751,11 +716,7 @@ def detection_process(
     # while the reload gate itself is checked) - drives the reload grace below.
     last_enemy_seen_time = -1e9   # -inf sentinel: "never seen" doesn't block reload
 
-    # Damage-scan state: sweep the view to find an unseen attacker on a GSI
-    # health drop (see AimConfig.damage_scan). The per-frame yaw is derived
-    # from the sensitivity so the whole sweep lands ~turn_degrees - computed
-    # fresh each trigger (not once at startup) since the angle is randomized
-    # per-turn now, not a fixed constant.
+    # Sweeps the view to find an unseen attacker on a GSI health drop (see AimConfig.damage_scan).
     prev_health = None
     scan_frames_left = 0
     scan_settle_left = 0
@@ -767,10 +728,8 @@ def detection_process(
     # after a target blinks out, so movement can't steal the camera mid-fight.
     engage_grace_left = 0
 
-    # Map navigation (movement/ package). Needs both a keyboard backend (WASD)
-    # and config.movement.enabled; otherwise stays off and the aimbot behaves
-    # exactly as before. Wrapped in a builder so the auto map detector can
-    # rebuild it for a different map at runtime.
+    # Needs a keyboard backend + config.movement.enabled. Wrapped in a builder
+    # so the auto map detector can rebuild it for a different map at runtime.
     def build_navigator(map_name: str):
         from movement import WaypointGraph, MapNavigator, build_mission
         graph_path = os.path.join(config.movement.maps_dir, f"{map_name}.json")
@@ -815,11 +774,8 @@ def detection_process(
         logger.warning("config.movement.enabled=True but config.minimap.enabled=False - "
                        "movement needs the minimap for position; movement off.")
 
-    # Auto map detection (movement/map_detector.py + movement/map_state.py):
-    # recognise the map from GSI/radar, switch navdata, auto-launch when
-    # unknown too long. The debounce/timing state machine is its own tested
-    # class (movement/map_state.py) - see tools/verify scripts for its
-    # behaviour under a clean "GSI reports a new map every frame" scenario.
+    # Recognises the map from GSI/radar, switches navdata, auto-launches when
+    # unknown too long. Debounce state machine lives in movement/map_state.py.
     map_detector = None
     map_tracker = None
     if config.movement.enabled and minimap_reader is not None and config.movement.auto_map:
@@ -924,12 +880,8 @@ def detection_process(
         if img is None:
             continue
 
-        # shared_state is a multiprocessing.Manager dict - every get/set is a
-        # synchronized IPC round-trip to the manager process. In this hot loop
-        # that was ~15 round-trips/frame (~750/s at 50fps). Instead: take ONE
-        # snapshot to read from, and collect writes into a plain dict flushed
-        # ONCE at the end of the frame. (These fields are just cross-process
-        # signals; a one-frame-stale read is irrelevant.)
+        # shared_state is a Manager dict - IPC round-trip per get/set. Snapshot
+        # once, batch writes, flush once at frame end.
         state = shared_state.copy()
         state_writes = {}
 
@@ -947,17 +899,9 @@ def detection_process(
         current_team_str = state.get("team", "ct")
         target_selector.config.current_team = Team(current_team_str)
 
-        # Update active weapon from shared state (drives which recoil
-        # pattern applies - "none" just means recoil compensation is
-        # skipped below, regardless of what pattern was last loaded). GSI
-        # now reports EVERY CS2 weapon by name (gsi/weapon_map.py), not just
-        # the ones with a spray pattern - set_weapon() always updates
-        # RecoilManager's active weapon (even to one with no pattern) so a
-        # pistol/sniper/shotgun can't keep applying the PREVIOUS weapon's
-        # pattern (see aiming/recoil.py::RecoilManager.set_weapon). Its
-        # return value tells us whether a pattern actually exists, which we
-        # surface in shared_state for the preview to show honestly instead
-        # of implying compensation is active when there's nothing loaded.
+        # set_weapon() always updates the active weapon (even with no pattern)
+        # so a previous weapon's recoil pattern can't linger; its return value
+        # tells the preview whether a pattern actually exists.
         new_weapon = state.get("weapon", "none")
         if new_weapon != current_weapon:
             if new_weapon != "none":
@@ -970,25 +914,14 @@ def detection_process(
         # Run detection
         detections = detector.detect(img, verbose=False)
 
-        # Track "last time an enemy was actually visible" UNCONDITIONALLY
-        # (not just inside the reload gate below) - a target briefly ducking
-        # behind a crate for a second is not "the enemy is gone", and reload
-        # should stay blocked through that dip instead of firing on the very
-        # first empty frame ("якшо противник зайде за ящик воно зразу
-        # перезаряджається, а він може винирнути").
+        # Tracked unconditionally so reload stays blocked through a brief
+        # duck-behind-cover dip, not just full disappearance.
         if target_selector.filter_enemies(detections):
             last_enemy_seen_time = time.perf_counter()
 
-        # Process if activated AND actually in a match - not in the CS2 menu
-        # (in_match from the previous frame's map-detection; one frame of lag
-        # is harmless, in_match itself only flips on a ~1s+ timescale). Stops
-        # aim/shoot from firing at menu artwork/UI while sitting in the menu,
-        # e.g. with auto_activate_all always leaving `activated` set.
-        # Note we call the selector even when `detections` is empty: a
-        # momentary zero-detection frame must go through the sticky-lock
-        # grace logic (which holds the lock for a few frames) rather than
-        # being treated as an instant target loss - otherwise the grace
-        # period would be defeated by full-frame dropouts before it helped.
+        # in_match gates aim/shoot off in the CS2 menu even with auto_activate_all.
+        # Called even with empty detections so the sticky-lock grace logic sees
+        # every frame, not just ones with a hit.
         if activated.is_set() and state.get("in_match", True):
             # select best target
             target = target_selector.select_best_target(
@@ -996,18 +929,9 @@ def detection_process(
                 max_distance=config.aim.max_assist_distance,
                 prefer_head=prefer_head_now,
             )
-            # A head shot at range is unrealistic regardless of burst
-            # timing - if the pick came back as a head that's angularly
-            # too small (i.e. really far in-game, regardless of where it
-            # sits on screen), redo the selection forcing body (the sticky
-            # radius still re-locks onto the same enemy's body box, not a
-            # fresh target).
+            # Head too small on screen (too far in-game) -> redo selection
+            # forcing body; sticky radius keeps the same enemy locked.
             if target is not None and target.is_head and not target_selector.last_pick_was_held:
-                # Skip entirely on a held (stale) target: this frame is
-                # already a no-op for aim/mouse below, and re-querying
-                # select_best_target here would count a second miss against
-                # the grace budget for the same frame (it hits the same
-                # miss path again since detections didn't change).
                 head_angle = fov_mouse.angular_height(target.y1, target.y2)
                 too_small = target_selector.resolve_head_size(
                     head_angle, config.aim.head_min_angular_size,
@@ -1034,10 +958,8 @@ def detection_process(
                 logger.info("Stopped shooting (deactivated)")
 
         if target is not None and not target_selector.last_pick_was_held:
-                # A big jump vs. last frame means this is a different
-                # target, not the same one moving/jittering - reset the
-                # filter so it snaps to the new target instead of easing
-                # toward it from the old aim point.
+                # Big jump vs last frame = different target, not jitter -
+                # reset filter to snap instead of ease.
                 switched = last_aim_point is None or hypot(
                     target.aim_x - last_aim_point[0], target.aim_y - last_aim_point[1]
                 ) > TARGET_SWITCH_RESET_DISTANCE
@@ -1054,12 +976,9 @@ def detection_process(
                 full_x = filtered_x + offset_x
                 full_y = filtered_y + offset_y
 
-                # Lead the target by its filtered velocity to counter
-                # pipeline latency. Skip it on the frame we just switched
-                # targets (the filter's velocity estimate is meaningless
-                # right after a reset - it would read the switch itself as
-                # enormous speed) and clamp the contribution so ordinary
-                # detection jitter can't fling the aim sideways.
+                # Lead by filtered velocity to counter pipeline latency. Skip
+                # right after a target switch (velocity estimate reads the
+                # switch as huge speed); clamp so jitter can't fling aim sideways.
                 active_prediction_lead_ms = config.aim.prediction_lead_ms
                 if is_shooting and config.aim.shooting_prediction_lead_ms is not None:
                     active_prediction_lead_ms = config.aim.shooting_prediction_lead_ms
@@ -1091,10 +1010,8 @@ def detection_process(
                     aim_result.mouse_x = int(clamped_x)
                     aim_result.mouse_y = int(clamped_y)
 
-                # Recoil compensation: raw per-frame mouse deltas from the
-                # pattern (not screen positions), added directly rather than
-                # run through the FOV/angle model - same convention as any
-                # public no-recoil script. Only while actually firing.
+                # Raw per-frame mouse deltas from the pattern, added directly
+                # (not through the FOV/angle model). Only while actually firing.
                 comp_x, comp_y = 0.0, 0.0
                 if config.aim.recoil.enabled and current_weapon != "none" and is_shooting:
                     comp_x, comp_y = recoil_manager.get_compensation()
@@ -1106,11 +1023,8 @@ def detection_process(
                     # Note: Removed one_shot clear here so it tracks continuously
                     pass
 
-                # Full per-frame breakdown WHILE SHOOTING only (naturally
-                # bounded to burst windows, not spammy outside a gunfight) -
-                # raw detection -> filtered -> recoil comp -> final move, so
-                # a reported "flies off target" can be traced to exactly
-                # which term did it instead of guessing at config knobs.
+                # Per-frame breakdown while shooting only, to trace a
+                # reported "flies off target" to the exact term.
                 if is_shooting:
                     logger.info(
                         f"SHOT-DBG raw=({target.aim_x:.1f},{target.aim_y:.1f}) "
@@ -1121,21 +1035,17 @@ def detection_process(
                         f"weapon={current_weapon} mult={recoil_manager._multiplier_for(current_weapon):.2f}"
                     )
 
-                # Auto-shoot if enabled and aimed close enough.
-                # Hysteresis: use a tight distance to START firing but a
-                # looser one to KEEP firing, so small aim wobble around the
-                # threshold doesn't spam start/stop every frame.
+                # Hysteresis: tight distance to start firing, looser to keep
+                # firing - avoids start/stop spam on wobble.
                 if config.aim.auto_shoot:
                     now = time.perf_counter()
                     is_pistol = current_weapon in PISTOL_TAP_WEAPONS
                     is_r8 = current_weapon == "r8"
 
                     if is_r8:
-                        # Opposite of the other pistols: HOLD for r8_charge_ms
-                        # (hammer charge) then release to actually fire - see
-                        # PISTOL_TAP_WEAPONS comment above. Non-blocking (no
-                        # time.sleep - tracked across frames via r8_charge_start,
-                        # same reasoning as the pending_weapon_select_at timer).
+                        # Opposite of other pistols: HOLD for r8_charge_ms then
+                        # release to fire (see PISTOL_TAP_WEAPONS above).
+                        # Tracked across frames via r8_charge_start, non-blocking.
                         start_threshold = max(config.aim.dead_zone, config.aim.shoot_start_distance)
                         release_threshold = max(start_threshold, config.aim.shoot_release_distance)
                         active_threshold = release_threshold if is_shooting else start_threshold
@@ -1168,10 +1078,8 @@ def detection_process(
                                 r8_charge_start = None
                             logger.info(f"Stopped shooting (target too far: {aim_result.pixel_distance:.1f}px)")
                     elif is_pistol:
-                        # Semi-auto: press+release cycling at
-                        # pistol_tap_interval_ms - see PISTOL_TAP_WEAPONS
-                        # comment. No burst-hold/pause concept here, each
-                        # click already IS one shot.
+                        # Semi-auto: press+release cycling at pistol_tap_interval_ms
+                        # (see PISTOL_TAP_WEAPONS). No burst-hold/pause - each click is one shot.
                         start_threshold = max(config.aim.dead_zone, config.aim.shoot_start_distance)
                         release_threshold = max(start_threshold, config.aim.shoot_release_distance)
                         active_threshold = release_threshold if is_shooting else start_threshold
@@ -1198,13 +1106,10 @@ def detection_process(
                             burst_pause_until = None
                         in_burst_pause = burst_pause_until is not None
 
-                        # Controlled burst fire: cut the trigger after
-                        # burst_fire_ms of continuous holding even if still
-                        # dead-on target, then hold off for burst_pause_ms
-                        # before allowing fire to resume. Mimics the short
-                        # bursts a real player uses to control spray, instead
-                        # of relying entirely on recoil.multiplier being tuned
-                        # exactly right.
+                        # Cut trigger after burst_fire_ms even if still on
+                        # target, hold off burst_pause_ms before resuming -
+                        # mimics real burst control instead of relying purely
+                        # on recoil.multiplier.
                         if (
                             is_shooting
                             and config.aim.burst_fire_ms is not None
@@ -1255,15 +1160,9 @@ def detection_process(
                         color=(0, 255, 0),
                     )
         elif target is not None:
-            # Held (stale) target during a brief detection blip - keep
-            # firing/lock exactly as they are (don't stop, don't reset
-            # recoil), but do NOT move the mouse or feed this frozen point
-            # into the position filter: the filter would read "velocity 0"
-            # while held, then a spurious huge velocity the instant fresh
-            # data resumes wherever the enemy actually is by then - THAT was
-            # overshooting the aim past the target ("улітає") once the blip
-            # cleared. Simply do nothing this frame; resumes cleanly next
-            # frame once select_best_target returns a fresh match.
+            # Held (stale) target during a brief blip - keep firing/lock as-is
+            # but don't move the mouse or feed the filter (would spike
+            # velocity and overshoot once fresh data resumes).
             pass
         else:
             # Genuinely no target, release if was shooting
@@ -1287,11 +1186,9 @@ def detection_process(
             elif not is_shooting and was_shooting:
                 recoil_manager.stop_firing()
 
-        # Auto-reload: when the bot is on, GSI reports the real ammo, the clip
-        # is low, there's spare ammo, we're not already reloading or firing,
-        # and no enemy is on screen (so we only reload during a lull) - tap R.
-        # Cooldown + GSI's own reloading state stop it from re-pressing during
-        # the reload animation.
+        # Reload when GSI reports low clip, spare ammo, no active fire, and
+        # no enemy on screen. Cooldown + GSI's reloading state stop
+        # re-presses during the reload animation.
         if (
             config.aim.auto_reload.enabled
             and keyboard_ctl is not None
@@ -1326,26 +1223,11 @@ def detection_process(
                     f"= half of {mag_size(current_weapon)}, reserve {ammo_reserve})"
                 )
 
-        # Auto-buy: on the map (in_match) but GSI says no gun yet (freezetime,
-        # not bought, or a DM respawn without one) - press the buy sequence.
-        # Cooldown lets it retry a few times in case the first press missed
-        # (menu not open yet, no money). Guards:
-        #   1. no_gun_grace_s: has_gun has to stay False for a bit before we
-        #      act on ITS OWN, not just the one frame right after death/
-        #      respawn where GSI briefly reports no weapon before the new
-        #      loadout lands - BUT `just_respawned` (set below, in the
-        #      health-edge block) short-circuits that wait: a confirmed
-        #      respawn is stronger evidence than "still no gun N seconds
-        #      later", so fire on it right away instead of waiting out the
-        #      grace period too (2026-07-21, user: more reliable to hook
-        #      the actual death/respawn event than only poll has_gun).
-        #      This is what actually fixes the Deathmatch false-trigger
-        #      report, not excluding DM outright - DM auto-buy is wanted
-        #      (2026-07-21, user: "не купляє" after DM got excluded here -
-        #      that exclusion overcorrected the original bug report).
-        #   2. Closes with B (not Esc) - user reported Esc sometimes doesn't
-        #      close the buy submenu; B does the same job (re-toggles it
-        #      shut) and is what's already proven to open it.
+        # On the map but GSI says no gun yet - press the buy sequence.
+        # Cooldown lets it retry if the first press missed. no_gun_grace_s
+        # debounces has_gun, but just_respawned short-circuits it since a
+        # confirmed respawn is stronger evidence. Closes with B, not Esc
+        # (Esc doesn't always close the buy submenu).
         if state.get("has_gun", True):
             no_gun_since = None
             just_respawned = False
@@ -1369,13 +1251,9 @@ def detection_process(
                 keyboard_ctl.tap(key)
                 time.sleep(config.aim.auto_buy.key_delay_ms / 1000.0)
             keyboard_ctl.tap("b")
-            # Weapon slot 1 = primary (not a buy-menu number - this is the
-            # separate "select weapon" keybind, only meaningful once the buy
-            # menu is closed). 2026-07-21, user: kept running around with the
-            # pistol still out after buying - this forces the switch to the
-            # just-bought rifle. Scheduled equip_delay_s out instead of a
-            # blocking sleep here - a 1-2s time.sleep() would freeze the
-            # WHOLE bot (aim included) for that long, every single buy.
+            # Weapon slot 1 = primary, forces switch off the pistol after
+            # buying. Scheduled via equip_delay_s, not a blocking sleep
+            # (that would freeze the whole bot for 1-2s every buy).
             pending_weapon_select_at = time.perf_counter() + config.aim.auto_buy.equip_delay_s
 
         if (
@@ -1386,14 +1264,10 @@ def detection_process(
             keyboard_ctl.tap("1")
             pending_weapon_select_at = None
 
-        # Deathmatch bonus weapon: press `key` (default drop/G) periodically
-        # to claim it whenever it's active - GSI has no "bonus active right
-        # now" signal and we don't have a reference screenshot to detect the
-        # HUD element reliably yet, so this just presses on an interval
-        # instead. Safe ONLY because Deathmatch specifically disables
-        # actually dropping your current weapon with this key (confirmed by
-        # the user, 2026-07-21) - gated on gsi_mode == "deathmatch" so it
-        # never fires on competitive/casual, where it would drop your gun.
+        # No GSI signal for "bonus active" - presses on an interval instead.
+        # Safe only because Deathmatch disables actually dropping your weapon
+        # with this key; gated on gsi_mode=="deathmatch" so it never drops
+        # your gun in competitive/casual.
         if (
             config.aim.dm_bonus_grab.enabled
             and keyboard_ctl is not None
@@ -1431,14 +1305,11 @@ def detection_process(
             state_writes["learn_map"] = False
 
         # --- Damage scan: shot from an unseen angle -> sweep to find them ---
-        # On a GSI health drop while the bot is active with NO enemy on screen,
-        # turn the view to look for the attacker. Aborts instantly if a target
-        # appears (the aim block already engaged it this frame). Owns the mouse
-        # while sweeping, so navigation yields (below).
-        # Engage priority: while a target is seen (or was just seen, within the
-        # grace window) the aim block owns the mouse and movement/scan yield -
-        # so aiming/shooting never fights navigation for the camera, even if
-        # detection blinks for a frame.
+        # On a GSI health drop with no enemy on screen, turn to look for the
+        # attacker. Aborts instantly if a target appears. Owns the mouse while
+        # sweeping so navigation yields.
+        # While a target is seen (or within the grace window after) aim owns
+        # the mouse and movement/scan yield.
         if activated.is_set() and target is not None:
             engage_grace_left = config.aim.engage_grace_frames
         elif engage_grace_left > 0:
@@ -1446,19 +1317,12 @@ def detection_process(
         engaging = activated.is_set() and (target is not None or engage_grace_left > 0)
 
         # --- "In a match?" + which map + auto-launch ---
-        # Signal priority (see movement/map_state.py for the timing/debounce
-        # state machine itself - it's isolated there so it's unit-tested,
-        # not re-derived by reading this loop):
-        #   1. GSI (exact, from the game itself): player.activity says
-        #      "playing" vs "menu", and map.name gives the exact map. This is
-        #      the reliable answer - no guessing from the radar image (which
-        #      false-positived "in a match" in the menu). Needs the GSI cfg
-        #      with "map"/"player_id" (both in gamestate_integration_cs2bot.cfg)
-        #      installed in CS2's cfg folder AND CS2 restarted - if map
-        #      switching isn't happening, that's the first thing to check
-        #      (the DEBUG log below shows which source is actually active).
-        #   2. Fallback (no GSI): match the radar to a navmesh silhouette.
-        #   3. Neither available: assume in a match (don't block movement).
+        # Signal priority (debounce state machine lives in movement/map_state.py):
+        #   1. GSI (exact): player.activity + map.name. Needs the GSI cfg
+        #      installed and CS2 restarted - if map switching isn't working,
+        #      check this first (DEBUG log below shows the active source).
+        #   2. Fallback: match the radar to a navmesh silhouette.
+        #   3. Neither available: assume in a match.
         now_m = time.perf_counter()
         gsi_activity = state.get("gsi_activity")
         gsi_map = state.get("gsi_map")
@@ -1466,12 +1330,9 @@ def detection_process(
         map_source = "none"
         if state.get("gsi_alive") and gsi_activity is not None:
             map_source = "gsi"
-            # OR with "gsi_map is set": map is a round/match-level field that
-            # stays populated through death/observing (only genuinely absent
-            # in the real menu) - a stronger signal than activity alone.
-            # Needed even with gsi_activity's own sticky-write fix (2026-07-21)
-            # because Deathmatch respawns constantly, so any remaining gap in
-            # activity reporting gets hit far more often than in competitive.
+            # gsi_map stays populated through death/observing (only absent in
+            # the real menu) - a stronger signal than activity alone, needed
+            # since Deathmatch respawns constantly.
             in_match_raw = (gsi_activity == "playing") or bool(gsi_map)
             if gsi_map:
                 det_map = strip_map_prefix(gsi_map)
@@ -1514,14 +1375,10 @@ def detection_process(
 
         hp = state.get("health")
 
-        # Death / respawn: dump the stale route so navigation rebuilds fresh
-        # from the new spawn (fixes the bugged "two routes / wrong route after
-        # death"). The navigator also self-resets on the respawn position jump;
-        # this GSI-based check covers respawns too close to catch by position.
-        # Also arms just_respawned for auto-buy (consumed above) - includes
-        # the very first health reading of the process too (prev_health is
-        # None), so a bot attached mid-round still gets the fast trigger for
-        # its first spawn, not just later ones.
+        # Death/respawn: dump the stale route so navigation rebuilds fresh
+        # (fixes "two routes after death"). Also arms just_respawned for
+        # auto-buy - includes the process's first health reading too, so a
+        # bot attached mid-round still gets the fast trigger.
         if hp is not None and hp > 0 and (prev_health is None or prev_health == 0):
             just_respawned = True
             movement_hold_until = time.perf_counter() + config.aim.auto_buy.movement_hold_s
@@ -1552,16 +1409,9 @@ def detection_process(
         if hp is not None:
             prev_health = hp
         # Turn phase: spin ~turn_degrees over turn_frames (humanized). Aborts
-        # once a target has been confirmed for abort_confirm_frames CONSECUTIVE
-        # frames, not a single one - a fast 150-200deg sweep crosses a lot of
-        # geometry, and target_selector locking onto a one-frame false/marginal
-        # detection mid-sweep (blood decal, flashbang smoke - see backlog #17)
-        # used to cut the turn short at a random point ("на половину повернулося"
-        # - user report, 2026-07-22) and hand the camera straight back to
-        # navigation. A REAL target stays visible for many frames, so this
-        # costs it only ~1 extra frame (~15-20ms) of reaction time while
-        # filtering out a one-frame blip entirely. Disengaging (activation
-        # toggled off) still aborts instantly - no reason to debounce that.
+        # only after abort_confirm_frames CONSECUTIVE "engaging" frames, not
+        # one - filters out a one-frame false/marginal detection (blood decal,
+        # flashbang smoke) mid-sweep. Disengaging still aborts instantly.
         if scan_frames_left > 0:
             if not activated.is_set():
                 scan_frames_left = 0
@@ -1586,10 +1436,8 @@ def detection_process(
                 scanning = True
                 if scan_frames_left == 0:   # turn done -> settle and look
                     scan_settle_left = config.aim.damage_scan.settle_frames
-        # Settle phase: hold still (no mouse, movement stays yielded) so the
-        # detector can lock the revealed enemy before walking resumes - this is
-        # what stops the scan<->navigate tug-of-war. Same debounce as the turn
-        # phase, for the same reason.
+        # Settle phase: hold still so the detector can lock the revealed enemy
+        # before walking resumes. Same debounce as the turn phase.
         elif scan_settle_left > 0:
             if not activated.is_set():
                 scan_settle_left = 0
@@ -1609,29 +1457,24 @@ def detection_process(
         state_writes["nav_scan"] = scanning
 
         # --- Map movement orchestration (state machine) ---
-        # Mutually exclusive with aiming per frame: ENGAGE (aim active AND an
-        # enemy is locked) always beats NAVIGATE, so only one of them ever
-        # moves the mouse in a given frame. A damage SCAN sits between them
-        # (above): it owns the mouse when triggered, so navigation yields.
-        # When engaging we release WASD and (on the navigate->engage
-        # transition) counter-strafe to a dead stop for an accurate shot; the
-        # aim/shoot block owns the mouse. When navigating, the navigator does.
+        # Mutually exclusive per frame: ENGAGE beats NAVIGATE, SCAN sits
+        # between them and owns the mouse when triggered. On navigate->engage
+        # we release WASD and counter-strafe to a dead stop for an accurate shot.
         nav_state = "scan" if scanning else "idle"
         nav_target = None
         nav_route = None
         if navigator is not None:
             h_img, w_img = img.shape[:2]
             radar_pos = minimap_reader.to_radar_local(minimap_pos, w_img, h_img)
-            # Prefer GSI's exact world position over the radar-image guess
-            # when it's available, fresh, and this map has calibration -
-            # fixes areas that overlap on the flat 2D radar but are at
-            # different heights (2026-07-21 bug report: dust2 "short" sits
-            # almost directly above CT spawn, so the image-based reader
-            # would sometimes think it was one when it was actually the
-            # other - GSI's position includes Z, no such ambiguity).
+            # Prefer GSI's exact world position over the radar-image guess when
+            # available/fresh/calibrated - fixes areas that overlap on the flat
+            # 2D radar but differ in height (GSI's position includes Z).
             gsi_pos = state.get("gsi_pos")
             gsi_fwd = state.get("gsi_forward")
             gsi_fresh = (time.time() - state.get("gsi_last_update", 0)) < 1.0
+            # Height goes to the navigator separately: it tells apart navmesh
+            # areas stacked on the same radar spot (different floors).
+            world_z = gsi_pos[2] if (gsi_pos is not None and gsi_fresh) else None
             if gsi_pos is not None and gsi_fresh:
                 gsi_radar_pos = world_to_radar_frac(current_map, gsi_pos[0], gsi_pos[1])
                 if gsi_radar_pos is not None:
@@ -1646,19 +1489,13 @@ def detection_process(
             # engaging (with grace) computed above - aim owns the mouse then.
             move_on = movement_activated.is_set()
 
-            # Stand still right after a respawn until the auto-buy sequence
-            # has had time to land (or has_gun confirms it landed early) -
-            # otherwise the bot was already sprinting off mid-purchase
-            # (2026-07-21 user report).
+            # Stand still after respawn until auto-buy has had time to land
+            # (or has_gun confirms it landed early).
             buying_hold = time.perf_counter() < movement_hold_until
             if not move_on or engaging or scanning or radar_pos is None or not in_match or buying_hold:
                 if held_keys:
-                    # Counter-strafe on the walk->scan transition too, not just
-                    # walk->engage: releasing WASD alone doesn't stop CS2's
-                    # movement momentum, so without this the bot visibly kept
-                    # sliding forward while the camera spun around for a damage
-                    # scan (2026-07-21, user: "хотьба повинна відключатися як
-                    # при стрільбі" - it wasn't, only combat got the dead-stop).
+                    # Counter-strafe on walk->scan too, not just walk->engage -
+                    # releasing WASD alone doesn't stop CS2's movement momentum.
                     if (engaging or scanning) and was_navigating and config.movement.counter_strafe:
                         _counter_strafe(keyboard_ctl, last_move_keys,
                                         config.movement.counter_strafe_ms)
@@ -1669,22 +1506,16 @@ def detection_process(
                              else ("buying" if buying_hold else
                              ("menu" if not in_match else "idle"))))
             else:
-                cmd = navigator.update(radar_pos, time.perf_counter(), facing_deg=facing_deg)
+                cmd = navigator.update(radar_pos, time.perf_counter(),
+                                       facing_deg=facing_deg, world_z=world_z)
                 _apply_keys(keyboard_ctl, held_keys, cmd.keys)
                 if cmd.yaw:
-                    # RAW mouse, not human_mouse - this is a per-frame CONVERGENCE
-                    # signal (steer toward the route point, re-evaluated every
-                    # frame), already eased by the navigator's own yaw_smooth EMA.
-                    # Routing that through WindMouse too (2026-07-21 regression:
-                    # lowering human_mouse_min_dist made this fire on most normal
-                    # steering corrections, not just big ones) means two
-                    # independent smoothers fighting the same signal - WindMouse's
-                    # per-call random wind doesn't know about previous frames, so
-                    # a should-be-converging correction could wobble left/right
-                    # instead, most visible standing still mid turn-in-place
-                    # (report: "стоїть на місці і крутить камеру то вправо то
-                    # вліво"). human_mouse stays in use for the damage-scan sweep
-                    # (a real one-shot gesture, not a continuous loop).
+                    # RAW mouse, not human_mouse - this is a per-frame
+                    # convergence signal already eased by yaw_smooth EMA.
+                    # Routing it through WindMouse too caused two independent
+                    # smoothers fighting each other (visible as camera wobble
+                    # mid turn-in-place). human_mouse stays for the damage-scan
+                    # sweep, a real one-shot gesture.
                     mouse.move_relative(int(cmd.yaw), 0)
                 last_move_keys = set(cmd.keys) & set(_OPPOSITE_KEY)
                 was_navigating = True
@@ -1747,10 +1578,8 @@ def preview_process(
 
     font = cv2.FONT_HERSHEY_SIMPLEX
 
-    # Load the waypoint graph so the overlay can show nodes/edges vs the real
-    # radar (to calibrate node coordinates). Independent of movement.enabled -
-    # you want to SEE the graph while tuning even before turning movement on.
-    # Wrapped so it can reload when the auto map detector switches maps.
+    # Loaded independent of movement.enabled - useful to see the graph while
+    # tuning even before movement is on. Wrapped so it can reload on map switch.
     def _load_overlay(map_name):
         graph_o = mesh_o = None
         try:
@@ -1806,13 +1635,8 @@ def preview_process(
                 font, 1.0, color, 2, cv2.LINE_AA,
             )
 
-        # Draw weapon/recoil-compensation status. GSI keeps reporting the
-        # weapon regardless of activation, but showing it as if "live" while
-        # the bot is off (CAPS LOCK) was confusing - nothing is actually
-        # engaging then. So the whole panel now leads with an explicit
-        # bot-active indicator, and only spells out weapon/recoil detail once
-        # activated - replacing the old ambiguous "(recoil ON/OFF)" tag with
-        # full, unambiguous phrases instead of bare ON/OFF.
+        # Leads with an explicit bot-active indicator; weapon/recoil detail
+        # only shown once activated, to avoid implying it's "live" while off.
         if config.preview.show_weapon:
             is_active = bool(state.get("activated", False))
 
@@ -1827,10 +1651,8 @@ def preview_process(
                 if weapon == "NONE":
                     recoil_status, color = "no weapon detected", (128, 128, 128)
                 elif not has_pattern:
-                    # GSI now names every weapon (pistols/snipers/shotguns
-                    # included), most of which never had a spray pattern to
-                    # begin with - say so plainly instead of implying
-                    # something's broken or that compensation is silently on.
+                    # Most weapons never had a spray pattern to begin with -
+                    # say so plainly instead of implying compensation is on.
                     recoil_status, color = "no recoil pattern for this weapon", (128, 128, 128)
                 elif config.aim.recoil.enabled:
                     recoil_status, color = "compensation ACTIVE", (0, 255, 0)
@@ -1886,9 +1708,8 @@ def preview_process(
                     maptext, mcol2 = f"MAP: in match, recognising... (nav {cur})", (0, 165, 255)
                 cv2.putText(img, maptext, (310, 290), font, 0.9, mcol2, 2, cv2.LINE_AA)
 
-        # Audio-orientation indicator (foundation): shows which side sound is
-        # coming from and how loud. Verifies capture works and hints where an
-        # unseen enemy is (turn-toward-sound is a later step).
+        # Shows which side sound is coming from and how loud - verifies
+        # capture works and hints at an unseen enemy's direction.
         if config.preview.show_audio:
             b = state.get("audio_bearing")
             lvl = state.get("audio_level", 0.0) or 0.0
@@ -1901,9 +1722,8 @@ def preview_process(
                 acol = (0, 255, 0) if lvl > 0.1 else (0, 165, 255)
             cv2.putText(img, atext, (310, 250), font, 1.0, acol, 2, cv2.LINE_AA)
 
-        # Minimap calibration overlay: the search box (tune rect_frac) and
-        # the detected player blip (tune the HSV range until the marker sits
-        # on the player arrow and nothing else).
+        # Calibration overlay: the search box (tune rect_frac) and the
+        # detected player blip (tune HSV until the marker sits on the arrow).
         if config.minimap.enabled:
             h, w = img.shape[:2]
             size_px = int(config.minimap.size_frac * h)
@@ -1915,9 +1735,8 @@ def preview_process(
                 return (int(x0 + p[0] * size_px), int(y0 + p[1] * size_px))
 
             if config.preview.show_movement:
-                # Accurate navmesh: draw walkable areas as tiny faint dots.
-                # These are aligned to the real radar (unlike the coarse hand
-                # graph), so you can see the mesh actually covers the map.
+                # Walkable areas as faint dots - aligned to the real radar,
+                # unlike the coarse hand graph.
                 if nav_mesh is not None:
                     for a in nav_mesh.areas:
                         cv2.circle(img, _rl_to_px(a), 1, (60, 160, 60), -1)
@@ -1929,10 +1748,9 @@ def preview_process(
                         cv2.line(img, _rl_to_px(route[i]), _rl_to_px(route[i + 1]),
                                  (255, 0, 255), 2, cv2.LINE_AA)
 
-                # Coarse callout labels ONLY in waypoint mode (no navmesh).
-                # With a navmesh, goals come from the mesh (correct positions),
-                # so the hand-guessed callout coords aren't drawn - they were
-                # wrong (e.g. t_spawn at the top when it's at the bottom).
+                # Waypoint-mode only - with a navmesh the hand-guessed callout
+                # coords are wrong (e.g. t_spawn drawn at the top when it's
+                # actually at the bottom), so they're skipped.
                 if nav_graph is not None and nav_mesh is None:
                     tgt_name = state.get("nav_target")
                     for name, npos in nav_graph.nodes.items():
@@ -1978,11 +1796,9 @@ def preview_process(
 
 
 def _launch_steam_uri(uri: str) -> None:
-    """Launch a steam:// URI via the steam binary directly (xdg-open is
-    unreliable across distros/desktops - version-dependent MIME/scheme
-    handling). When this process is root (needed for the `keyboard` hotkey
-    lib on Linux), Steam runs as the desktop user, so root can't reach its
-    session - drop to SUDO_USER via `sudo -u` first."""
+    """Launch via the steam binary directly (xdg-open is unreliable across
+    distros). Drops from root (needed for the keyboard hotkey lib) to
+    SUDO_USER via `sudo -u` since Steam runs as the desktop user."""
     steam_bin = shutil.which("steam") or "/usr/bin/steam"
     cmd = [steam_bin, uri]
     if os.geteuid() == 0:
@@ -1996,14 +1812,9 @@ def _launch_steam_uri(uri: str) -> None:
 
 
 def _sync_gsi_cfg(config: AppConfig) -> None:
-    """Copy gsi/gamestate_integration_cs2bot.cfg into CS2's own cfg folder
-    whenever it differs from what's deployed there (missing, stale, or never
-    installed) - so editing that file here always actually reaches the game
-    instead of silently going stale (2026-07-21: a 3-days-outdated deployed
-    copy - missing "map" and "player_position" - made two separate GSI-based
-    fixes look broken when the bot side was fine the whole time). CS2 only
-    reads GSI cfgs at startup, so this only helps on the NEXT launch if CS2
-    is already running - logs loudly to make that obvious."""
+    """Copy gsi/gamestate_integration_cs2bot.cfg into CS2's cfg folder when it
+    differs from what's deployed there, so edits here always reach the game.
+    CS2 only reads GSI cfgs at startup - logs loudly if it's already running."""
     src = os.path.join(os.path.dirname(__file__), "gsi", "gamestate_integration_cs2bot.cfg")
     cfg_dir = os.path.join(
         os.path.expanduser(config.cs2_install_dir), "game", "csgo", "cfg")
@@ -2066,21 +1877,16 @@ def main() -> int:
     - edit AimConfig/FOVConfig/DetectorConfig/AppConfig there, not here.
     """
     config = create_default_config()
-    # Must happen before any multiprocessing.Process(...).start() below - the
-    # subprocesses are forkserver-spawned (fresh interpreter, re-imports this
-    # module) rather than fork-inherited, so they only pick up the level via
-    # this env var (set here) hitting the module-level basicConfig above when
-    # they start, not via any live object handed to them.
+    # Must happen before any Process.start() - forkserver children re-import
+    # this module fresh and only pick up the level via this env var.
     os.environ["CS2BOT_DEBUG"] = "1" if config.debug_logging else "0"
     logging.getLogger().setLevel(logging.DEBUG if config.debug_logging else logging.INFO)
     if sys.platform.startswith("linux"):
         _sync_gsi_cfg(config)
         _ensure_cs2_running(config)
 
-    # Find the CS2 window and derive the actual capture region from it.
-    # get_window_rect_safe auto-picks the right backend for this OS (Linux
-    # via xdotool, Windows via win32gui) and falls back to a sane default
-    # if the window can't be found instead of raising.
+    # get_window_rect_safe auto-picks the backend for this OS (xdotool/win32gui)
+    # and falls back to a sane default instead of raising.
     try:
         rect = get_window_rect_safe(
             config.window_title,

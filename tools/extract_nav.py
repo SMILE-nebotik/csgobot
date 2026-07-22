@@ -27,6 +27,7 @@ import struct
 import sys
 from collections import defaultdict
 from pathlib import Path
+from typing import List
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from movement.radar_calib import RADAR_CALIB  # noqa: E402 (single source of truth)
@@ -63,7 +64,7 @@ def find_corner_cloud(data: bytes):
 
 
 def parse_nav(data: bytes):
-    """-> (centers[list[(x,y)] world], adjacency[dict[int,set[int]]])."""
+    """-> (centers[list[(x,y,z)] world], adjacency[dict[int,set[int]]])."""
     coff0, cnt = find_corner_cloud(data)
     coff = coff0 + 4
     corners = [struct.unpack_from("<fff", data, coff + i * 12) for i in range(cnt)]
@@ -77,11 +78,15 @@ def parse_nav(data: bytes):
         o += 4  # v35+ per-polygon skip
         polys.append(idx)
 
+    # Keep Z: the radar is a flat top-down projection, so two areas on
+    # different floors can land on the same 2D spot. Height is what tells
+    # them apart, both when bridging islands below and at runtime.
     centers = []
     for idx in polys:
         pts = [corners[i] for i in idx]
         centers.append((sum(p[0] for p in pts) / len(pts),
-                        sum(p[1] for p in pts) / len(pts)))
+                        sum(p[1] for p in pts) / len(pts),
+                        sum(p[2] for p in pts) / len(pts)))
 
     # adjacency: areas sharing >=1 corner are walkable neighbours. (CS2 also
     # stores explicit per-edge connections we skip, so this alone leaves a few
@@ -118,32 +123,40 @@ def _components(n: int, adj) -> List[List[int]]:
     return comps
 
 
-def _bridge_components(centers, adj, max_bridge=200.0):
+def _bridge_components(centers, adj, max_bridge=200.0, max_dz=90.0):
     """Connect each disconnected island to the main mesh via the shortest
     cross-component area pair (only where genuinely close, so we never link
     across the map). Guarantees near-full connectivity without parsing the
     hard explicit-connection records, and adds far fewer spurious edges than
-    blanket proximity linking."""
+    blanket proximity linking.
+
+    Distance is 3D and height difference is capped separately: measuring in
+    2D would happily bridge one floor to the one above it, inventing a
+    connection that goes through the floor. The bot then routes into a
+    surface it cannot walk through and wedges there, which is exactly the
+    failure seen on the vertical maps.
+    """
     n = len(centers)
     comps = _components(n, adj)
     if len(comps) <= 1:
         return
     comps.sort(key=len, reverse=True)
-    main = set(comps[0])
     main_list = comps[0]
     for comp in comps[1:]:
         best = None
         for a in comp:
-            ax, ay = centers[a]
+            ax, ay, az = centers[a]
             for b in main_list:
-                bx, by = centers[b]
-                d = (ax - bx) ** 2 + (ay - by) ** 2
+                bx, by, bz = centers[b]
+                if abs(az - bz) > max_dz:
+                    continue
+                d = (ax - bx) ** 2 + (ay - by) ** 2 + (az - bz) ** 2
                 if best is None or d < best[0]:
                     best = (d, a, b)
         if best and best[0] ** 0.5 <= max_bridge:
             _, a, b = best
             adj[a].add(b); adj[b].add(a)
-            main.update(comp); main_list.extend(comp)
+            main_list.extend(comp)
 
 
 def main():
@@ -175,7 +188,7 @@ def main():
     # world -> radar-local (0..1 within the radar box)
     def to_local(wx, wy):
         return (((wx - pos_x) / scale) / 1024.0, ((pos_y - wy) / scale) / 1024.0)
-    areas = [list(to_local(x, y)) for (x, y) in centers]
+    areas = [list(to_local(x, y)) for (x, y, _z) in centers]
     edges = sorted({(min(a, b), max(a, b)) for a, nbrs in adj.items() for b in nbrs})
 
     out_dir = Path(__file__).resolve().parent.parent / "movement" / "navdata"
@@ -185,6 +198,9 @@ def main():
         "map": m,
         "calib": {"pos_x": pos_x, "pos_y": pos_y, "scale": scale},
         "areas": [[round(x, 5), round(y, 5)] for x, y in areas],
+        # World-space height per area, same order as `areas`. Kept separate so
+        # older navmesh files (no "z") still load.
+        "z": [round(z, 1) for (_x, _y, z) in centers],
         "edges": [[a, b] for a, b in edges],
     }))
     print(f"  wrote {out} ({out.stat().st_size//1024} KB)")

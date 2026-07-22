@@ -12,13 +12,10 @@ RADAR_CALIB from here instead of keeping their own copy.
 import math
 from typing import Optional, Tuple
 
-# "pos_x"/"pos_y" = the world coordinate of the overview image's UPPER-LEFT
-# corner; "scale" = world units per overview pixel. The overview image
-# itself is always 1024x1024. cs_italy is deliberately not here - its
-# overview file has "rotate 1", which this simple affine transform doesn't
-# account for. de_boulder/de_debris/de_eldorado/de_fachwerk/de_poseidon/
-# cs_shelter ship no resource/overviews/*.txt client-side at all (checked
-# via the vpk package against both pak01_dir.vpk and each map's own .vpk).
+# pos_x/pos_y = world coord of the overview image's upper-left corner;
+# scale = world units per pixel (image is always 1024x1024). cs_italy
+# excluded ("rotate 1", unsupported by this transform); de_boulder/debris/
+# eldorado/fachwerk/poseidon/cs_shelter ship no overview file at all.
 RADAR_CALIB = {
     "de_dust2":    (-2476.0, 3239.0, 4.4),
     "de_mirage":   (-3230.0, 1713.0, 5.0),

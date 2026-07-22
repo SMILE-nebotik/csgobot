@@ -64,10 +64,8 @@ def parse_active_weapon(payload: dict) -> Optional[Tuple[str, int, int, bool]]:
     return None
 
 
-# GSI's per-weapon "type" for a PRIMARY weapon - deliberately excludes
-# "Pistol": everyone always has a starting/backup pistol, so counting it
-# would make auto-buy think a rifle round is already sorted and never fire
-# (2026-07-21 bug report: "якщо є пістолет ... то вже не купляє зброю").
+# Deliberately excludes "Pistol" - everyone has a starting pistol, so
+# counting it would make auto-buy think a rifle round is already sorted.
 _PRIMARY_TYPES = {"Rifle", "SniperRifle", "Submachine Gun", "Shotgun", "Machine Gun"}
 
 
@@ -91,17 +89,12 @@ def player_has_primary(payload: dict) -> Optional[bool]:
 
 def parse_player_position(payload: dict) -> Optional[Tuple[float, float, float, float, float, float]]:
     """(x, y, z, forward_x, forward_y, forward_z) from GSI's "player_position"
-    component, or None if that component isn't enabled in the cfg (see
-    gamestate_integration_cs2bot.cfg) or the fields are missing this packet.
-    Both position and forward are Valve's comma-separated-string format
-    ("1234.5, -678.9, 12.3"), not JSON arrays.
+    component, or None if disabled in the cfg or missing this packet. Both
+    fields are Valve's comma-separated-string format, not JSON arrays.
 
-    This is EXACT world position from the game engine, not a computer-vision
-    guess off the radar image - main.py prefers it over the image-based
-    MinimapReader position when available (2026-07-21: fixes 2D-radar
-    ambiguity between overlapping-but-different-height areas, e.g. dust2
-    "short" sitting almost directly above CT spawn, which is invisible on a
-    flat top-down radar - the bot was mixing the two up).
+    Exact world position from the engine, not a CV guess off the radar image -
+    main.py prefers it when available (fixes 2D-radar ambiguity between
+    overlapping-but-different-height areas, e.g. dust2 "short" above CT spawn).
     """
     player = payload.get("player")
     if not isinstance(player, dict):
@@ -109,12 +102,8 @@ def parse_player_position(payload: dict) -> Optional[Tuple[float, float, float, 
     pos_s = player.get("position")
     fwd_s = player.get("forward")
     if not pos_s or not fwd_s:
-        # Diagnostic (2026-07-22): player_position is enabled in the cfg and
-        # GSI is otherwise alive (map/activity/weapons all flowing), but
-        # position/forward never showed up - one-shot dump of what CS2
-        # ACTUALLY sent under "player" so we can see whether the field is
-        # missing, renamed, or nested differently than expected instead of
-        # guessing blind.
+        # One-shot diagnostic dump of what CS2 actually sent under "player"
+        # when position/forward never showed up despite GSI being alive.
         global _missing_pos_logged
         if not _missing_pos_logged:
             _missing_pos_logged = True
@@ -185,32 +174,21 @@ def run_gsi_server(shared_state: dict, stop_event, config) -> None:
                 hp = ps.get("health")
                 if hp is not None:
                     shared_state["health"] = int(hp)
-                # Player activity ("playing" in a game, "menu"/"textinput" in
-                # menus) + current map name: the exact, game-authoritative
-                # answer to "am I in a match, and which map?" - far more
-                # reliable than reading it off the radar image.
-                # gsi_activity is sticky: only overwrite when the payload
-                # actually HAS it (2026-07-21 bug - on death/observing a
-                # teammate, some packets briefly omit "player"/"activity" even
-                # though the match is still live; a bare .get() was nulling
-                # gsi_activity on those packets, which main.py read as "left
-                # the match" and could fire auto-launch mid-round). A packet
-                # genuinely sent from the menu still explicitly reports
-                # activity="menu" - it doesn't omit the key, so this doesn't
-                # weaken real menu detection.
-                # gsi_map is NOT sticky - "map" is genuinely absent (not just
-                # omitted-by-glitch) whenever you're actually in the menu, so
-                # that transition needs to keep going through as None.
+                # Player activity + map name: game-authoritative answer to
+                # "am I in a match, and which map?"
+                # gsi_activity is sticky - only overwrite when the payload
+                # actually has it, since some packets briefly omit it (e.g.
+                # observing a teammate) without the match actually ending.
+                # A real menu packet still explicitly reports activity="menu".
+                # gsi_map is NOT sticky - it's genuinely absent in the menu.
                 player = payload.get("player") or {}
                 activity = player.get("activity")
                 if activity is not None:
                     shared_state["gsi_activity"] = activity
                 map_obj = payload.get("map") or {}
                 shared_state["gsi_map"] = map_obj.get("name")
-                # "competitive"/"casual"/"deathmatch"/... - drives the DM
-                # bonus-weapon key press (main.py) - gated on this specifically
-                # because pressing that key on any OTHER mode drops your
-                # current weapon; only Deathmatch disables that side effect.
+                # Drives the DM bonus-weapon key press (main.py) - gated on
+                # this because that key drops your weapon in any other mode.
                 shared_state["gsi_mode"] = map_obj.get("mode")
             except Exception as e:  # never let one bad packet kill the server
                 logger.debug(f"GSI parse error: {e}")

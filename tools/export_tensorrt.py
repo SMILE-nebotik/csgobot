@@ -34,7 +34,7 @@ def export_model(weights_path: str, workspace_gb: float = 2.0):
     
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Export YOLOv8 to TensorRT")
-    parser.add_argument("--weights", type=str, default="../yolov8/cs2_yolov8m_640_augmented_v4.pt", help="Path to .pt weights file")
+    parser.add_argument("--weights", type=str, default="../vision/yolov8/cs2_yolov8m_640_augmented_v4.pt", help="Path to .pt weights file")
     parser.add_argument("--workspace", type=float, default=2.0, help="Max workspace size in GB for TRT builder")
     
     args = parser.parse_args()

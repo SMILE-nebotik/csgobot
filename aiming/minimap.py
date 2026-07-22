@@ -65,24 +65,19 @@ class MinimapReader:
         self.hsv_low = np.array(hsv_low, dtype=np.uint8)
         self.hsv_high = np.array(hsv_high, dtype=np.uint8)
         self.min_area = min_area
-        # Facing-cone detection (read_facing): the local player marker is a
-        # cyan dot PLUS a white translucent FOV wedge pointing where the
-        # player looks. The wedge is low-saturation/high-value, distinct from
-        # the high-saturation dot - so near the dot we grab (S<cone_s_max,
-        # V>cone_v_min) pixels and take their centroid direction.
+        # Facing cone: the player marker is a cyan dot + a white translucent
+        # FOV wedge. Wedge is low-sat/high-val, distinct from the dot, so we
+        # grab (S<cone_s_max, V>cone_v_min) pixels near the dot for centroid direction.
         self.cone_window_px = cone_window_px
         self.cone_s_max = cone_s_max
         self.cone_v_min = cone_v_min
         self.cone_min_px = cone_min_px
 
-        # --- Temporal stability (fixes "arrow jitters" + "enemy red dot read
-        # as the player") ---
-        # facing_smooth: EMA factor on the (noisy, few-pixel) cone facing angle,
-        #   applied HERE at the sensor so preview + navigator both get a stable
-        #   angle. facing_flip_reject_deg: damp one-frame ~flips (noise).
-        # track_max_jump_frac: if the player blip jumps farther than this in one
-        #   frame it's a teleport/respawn, so drop the temporal anchor instead
-        #   of dragging it across the map.
+        # facing_smooth: EMA on the noisy cone angle, applied here so
+        # preview + navigator both see a stable angle.
+        # facing_flip_reject_deg: damp one-frame ~180deg flips (noise).
+        # track_max_jump_frac: a bigger jump is a teleport/respawn, drop
+        # the temporal anchor instead of dragging it across the map.
         self.facing_smooth = facing_smooth
         self.facing_flip_reject_deg = facing_flip_reject_deg
         self.track_max_jump_frac = track_max_jump_frac

@@ -95,25 +95,22 @@ def check_cuda():
 
 
 def check_yolo_weights():
-    """Check if YOLO weights exist."""
-    import os
-    weights_path = "./yolov8/cs2_yolov8m_640_augmented_v4.pt"
+    """Check that at least one usable detector model is present."""
+    from pathlib import Path
+    from config import DetectorConfig
+    from vision.models import discover, pick_best
 
-    if os.path.exists(weights_path):
-        logger.info(f"✓ YOLO weights found: {weights_path}")
-        return True
-    else:
-        logger.warning(f"✗ YOLO weights NOT found: {weights_path}")
-        logger.warning("  You need to download the model weights")
-
-        # Check for alternative weights
-        alt_weights = "./yolov8/best.pt"
-        if os.path.exists(alt_weights):
-            logger.info(f"  → Alternative weights found: {alt_weights}")
-            logger.info("  → Update run.py to use this path")
-            return True
-
+    root = Path(__file__).resolve().parent
+    classes = DetectorConfig().class_names
+    models = discover(root / "vision" / "yolov8", classes, root=root)
+    if not models:
+        logger.warning("✗ No usable YOLO model in vision/yolov8/")
+        logger.warning(f"  A model must have classes {classes}")
         return False
+    # Report what "auto" would actually load, not just the top of the list.
+    chosen = pick_best(root / "vision" / "yolov8", classes, root=root)
+    logger.info(f"✓ {len(models)} usable model(s); auto picks: {chosen}")
+    return True
 
 
 def check_keyboard_permissions():

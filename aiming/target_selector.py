@@ -80,40 +80,22 @@ class TargetSelector:
         self._center_x = screen.width / 2
         self._center_y = screen.height / 2
 
-        # Sticky lock state. `_last_target_center` is the enemy we're
-        # currently committed to; `_lock_lost_frames` counts consecutive
-        # frames we failed to re-match it (detection dropout / it moved /
-        # died). We only give up the lock after lock_grace_frames misses -
-        # that's what stops the aim from flip-flopping between several
-        # on-screen enemies every time the current one blinks out for a
-        # frame. See select_best_target.
+        # Sticky lock: _last_target_center is the enemy we're committed to;
+        # _lock_lost_frames counts consecutive re-match misses. Give up only
+        # after lock_grace_frames, to stop flip-flopping on a blink-out.
         self._last_target_center: Optional[Tuple[float, float]] = None
         self._lock_lost_frames: int = 0
-        # The actual Target object from the last successful match - held and
-        # RE-RETURNED (not None) during a grace-period miss, so aim/shoot
-        # continue smoothly through a 1-2 frame detection blip instead of
-        # cutting the trigger and pausing tracking every single miss (see
-        # _register_lock_miss - this was the real cause of the reported
-        # tremor/"калашматить": normal YOLO frame-to-frame detection noise
-        # was toggling is_shooting off/on and resetting recoil comp on
-        # every blip, even though the LOCK itself correctly survived it).
+        # Held and re-returned (not None) during a grace-period miss, so
+        # aim/shoot continue smoothly through a 1-2 frame detection blip
+        # instead of toggling is_shooting and resetting recoil comp on it.
         self._last_target: Optional[Target] = None
-        # True when the Target select_best_target just returned is a HELD
-        # (stale, from a previous frame) one, not a fresh match this frame.
-        # The caller must NOT feed a held target's position into the mouse/
-        # position-filter pipeline: the filter would read "velocity 0" while
-        # frozen, then a huge spurious "velocity" the instant fresh data
-        # resumes at wherever the enemy actually is by then, overshooting.
-        # Only "still shooting/still locked" should survive a held frame,
-        # not "still moving the mouse toward this exact stale point".
+        # True when the returned Target is HELD (stale), not fresh. Caller
+        # must not feed a held target's position into the position filter -
+        # it would spike velocity and overshoot once fresh data resumes.
         self.last_pick_was_held: bool = False
 
-        # Sticky head/body decision (same lifecycle as the lock above). A
-        # target's angular head size naturally jitters frame to frame
-        # (detection box noise) - checking it against head_min_angular_size
-        # with a bare threshold flip-flops the aim point between the head and
-        # body box every time it crosses, which looks like a tremor and never
-        # lets the aim settle. See resolve_head_size().
+        # Sticky head/body decision - a bare threshold check against
+        # head_min_angular_size flip-flops on detection jitter. See resolve_head_size().
         self._head_forced_body: bool = False
 
     def reset_lock(self) -> None:

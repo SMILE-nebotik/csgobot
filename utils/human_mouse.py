@@ -1,20 +1,15 @@
 """Human-like mouse motion wrapper (WindMouse).
 
-Wraps a mouse-control backend so a single LARGE relative move - a discrete,
-one-shot camera TURN (currently: the damage-scan "look behind" sweep) - is
-emitted as a short, slightly curved and jittered path via
-utils.windmouse.wind_mouse instead of one rigid teleport-delta. Small moves
-pass straight through unchanged.
+Wraps a mouse-control backend so a single LARGE relative move (a discrete,
+one-shot camera turn - currently the damage-scan sweep) is emitted as a
+short, curved/jittered path via utils.windmouse.wind_mouse instead of one
+rigid teleport-delta. Small moves pass straight through unchanged.
 
-Deliberately NOT used for aim tracking (accuracy-critical, already smoothed
-frame-by-frame - WindMouse wander would only hurt precision) NOR for
-navigation steering (2026-07-21: also a frame-by-frame signal, already eased
-by the navigator's own yaw_smooth EMA - routing that through WindMouse too
-meant two independent smoothers fighting the same converging correction,
-which could visibly wobble left/right instead of settling, worst while
-standing still turning in place). Only genuinely one-shot camera gestures
-belong here. Everything other than move_relative (press/release/move/...) is
-delegated straight to the wrapped backend.
+Deliberately NOT used for aim tracking or navigation steering - both are
+frame-by-frame signals already eased by their own smoothing, and routing
+them through WindMouse too causes two independent smoothers to fight each
+other. Only genuinely one-shot camera gestures belong here. Everything
+other than move_relative is delegated straight to the wrapped backend.
 """
 
 from math import hypot
@@ -42,11 +37,9 @@ class HumanMouse:
                 self._mouse.move_relative(dx, dy)
             return
 
-        # Build a full WindMouse path (curved + jittered), then SUBSAMPLE it to
-        # at most max_substeps points. WindMouse naturally emits hundreds-to-
-        # thousands of ~1px steps (and oscillates around the target), which
-        # would flood XTest if sent verbatim; subsampling keeps the human shape
-        # while bounding the number of real mouse events per turn.
+        # Build a full WindMouse path, then subsample to at most max_substeps
+        # points - WindMouse emits hundreds-to-thousands of ~1px steps, which
+        # would flood XTest if sent verbatim.
         pts = [(0, 0)]
 
         def cb(x: int, y: int) -> None:

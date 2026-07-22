@@ -111,13 +111,9 @@ class YOLOv8Detector(BaseDetector):
             "iou": self.iou_threshold,
         }
 
-        # Compiled models (ONNX/TensorRT) have a fixed input shape baked
-        # into the graph and Ultralytics matches it automatically. A .pt
-        # model has no such fixed shape - without an explicit imgsz here,
-        # Ultralytics silently defaults to a 640 square, downscaling
-        # (and squashing the aspect ratio of) whatever capture size is
-        # actually configured. Pass the real frame shape so a .pt model
-        # runs at full resolution too.
+        # A .pt model has no fixed input shape - without an explicit imgsz,
+        # Ultralytics silently defaults to a squashed 640 square. Pass the
+        # real frame shape so it runs at full resolution too.
         if not self.is_compiled:
             predict_kwargs["imgsz"] = (image.shape[0], image.shape[1])
 

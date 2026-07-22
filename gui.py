@@ -40,14 +40,37 @@ QLabel#status { color: #8fb3ff; font-weight: bold; }
 """
 
 
-def _available_models():
-    # "./"-prefixed to match config.py's DetectorConfig.weights_path format
-    # exactly, so _select()'s findText() actually matches.
-    paths = sorted(glob.glob(str(ROOT / "yolov8" / "cs2_*.engine")))
-    return ["./" + os.path.relpath(p, ROOT) for p in paths]
+def _model_choices():
+    """(label, value) for the model box - "auto" first, then every usable
+    model best-first. Values are what gets written to gui_config.json."""
+    from vision.models import discover, pick_best
+    models_dir = ROOT / "vision" / "yolov8"
+    try:
+        found = discover(models_dir, botconfig.DetectorConfig().class_names, root=ROOT)
+        best = pick_best(models_dir, botconfig.DetectorConfig().class_names, root=ROOT)
+    except Exception as e:
+        return [(f"(не вдалось прочитати моделі: {e})", "auto")]
+    auto_label = ("Авто — найкраща" + (f" (зараз {Path(best).name})" if best else " (моделей не знайдено)"))
+    # TensorRT first: it is several times faster than the same model as .pt,
+    # and .onnx needs a CUDA runtime that is not always installed. Ordering
+    # the list this way keeps the sensible picks at the top instead of
+    # leading with a big ONNX file that may not even load.
+    found.sort(key=lambda m: (m.fmt != ".engine", -m.fitness))
+    return [(auto_label, "auto")] + [(m.label, m.path) for m in found]
 
 
 CLICKS_FILE = MAPS_DIR / "launch_clicks.txt"
+
+
+def _saved_weights_choice() -> str:
+    """What the user last picked, NOT the path config resolved it to -
+    otherwise "auto" would show as whichever model it happened to select."""
+    try:
+        import json
+        data = json.loads(botconfig.GUI_CONFIG_PATH.read_text(encoding="utf-8"))
+        return data.get("weights_path", "auto")
+    except Exception:
+        return "auto"
 
 
 def _current_aggression() -> str:
@@ -88,8 +111,11 @@ class MainWindow(QMainWindow):
         form = QVBoxLayout(opts)
 
         self.model_box = QComboBox()
-        self.model_box.addItems(_available_models())
-        self._select(self.model_box, cur.detector.weights_path)
+        for label, value in _model_choices():
+            self.model_box.addItem(label, userData=value)
+        # cur.detector.weights_path is already resolved to a real file, so
+        # match on what was SAVED to keep "auto" showing as auto.
+        self._select_data(self.model_box, _saved_weights_choice())
         form.addWidget(QLabel("Модель"))
         form.addWidget(self.model_box)
 
@@ -179,6 +205,10 @@ class MainWindow(QMainWindow):
         if i >= 0:
             box.setCurrentIndex(i)
 
+    def _select_data(self, box: QComboBox, value: str) -> None:
+        i = box.findData(value)
+        box.setCurrentIndex(i if i >= 0 else 0)   # unknown/missing -> "auto"
+
     def _update_click_hint(self) -> None:
         n = _click_points_count()
         if n:
@@ -199,7 +229,7 @@ class MainWindow(QMainWindow):
     def _save_config(self) -> None:
         import json
         data = {
-            "weights_path": self.model_box.currentText(),
+            "weights_path": self.model_box.currentData(),
             "mission": self.mode_box.currentData(),
             "preview_enabled": self.preview_box.isChecked(),
             "auto_activate_all": self.auto_activate_box.isChecked(),
