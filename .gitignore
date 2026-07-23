@@ -187,6 +187,9 @@ fabric.properties
 # custom
 _untracked
 
+# Steam account pool - local DB with plaintext passwords, never in git
+accounts.db
+
 # Training output (ultralytics writes runs/detect/... - artifacts, not source)
 runs/
 
