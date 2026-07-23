@@ -66,17 +66,60 @@ def check_mouse_controls():
         return False
 
 
+def check_platform():
+    """Report the detected session and whether its backends are usable."""
+    import platform_profiles as pp
+
+    profile = pp.resolve("auto")
+    logger.info(f"✓ Session detected: {profile.label}")
+    problems = pp.check(profile)
+    for p in problems:
+        logger.warning(f"  ⚠ {p}")
+    return not problems
+
+
 def check_grabber():
-    """Check if MSS grabber works."""
+    """Check the grabber this session actually uses - and that it returns a
+    real frame. On Wayland mss "works" but every pixel is black, which used to
+    look like a passing check while the bot saw nothing."""
+    import numpy as np
+    from config import create_default_config
+    from grabbers import get_grabber
+
     try:
-        from grabbers import get_grabber
-        grabber = get_grabber("mss")
-        logger.info("✓ MSS screen grabber works")
-        grabber.cleanup()
+        config = create_default_config()
+        name = config.grabber_type
+    except Exception as e:
+        logger.error(f"✗ Could not resolve grabber from config: {e}")
+        return False
+
+    try:
+        grabber = get_grabber(name, **config.grabber_options)
+    except Exception as e:
+        logger.error(f"✗ Grabber '{name}' failed to start: {e}")
+        return False
+
+    try:
+        img = grabber.get_image({"left": 100, "top": 100, "width": 320, "height": 320})
+        if img is None:
+            # The window-bound grabber needs CS2 running to have anything to read.
+            logger.warning(f"⚠ Grabber '{name}' returned no frame "
+                           f"(is CS2 running? it captures the game window)")
+            return False
+        if float(np.asarray(img).std()) < 1.0:
+            logger.error(f"✗ Grabber '{name}' returns a BLANK frame - the bot "
+                         f"would be blind. On Wayland use the Hyprland profile.")
+            return False
+        logger.info(f"✓ Screen grabber '{name}' works (real frame)")
         return True
     except Exception as e:
-        logger.error(f"✗ MSS grabber failed: {e}")
+        logger.error(f"✗ Grabber '{name}' failed: {e}")
         return False
+    finally:
+        try:
+            grabber.cleanup()
+        except Exception:
+            pass
 
 
 def check_cuda():
@@ -114,15 +157,27 @@ def check_yolo_weights():
 
 
 def check_keyboard_permissions():
-    """Check if we can use keyboard library."""
+    """Check that global hotkeys can read the input devices - WITHOUT root.
+
+    The old `keyboard` package refused to run unless euid was 0, which forced
+    sudo, which in turn stripped the Wayland/X authority out of the environment
+    and broke display access entirely. Hotkeys are evdev-based now, so being in
+    the `input` group is enough.
+    """
     try:
-        import keyboard
-        logger.info("✓ keyboard library imported")
-        logger.warning("⚠ Note: keyboard library may require root permissions on Linux")
-        logger.warning("  If you get permission errors, run with sudo or configure udev rules")
+        from controls.hotkeys import HotkeyListener
+        listener = HotkeyListener()
+        devices = listener._keyboards()
+        for d in devices:
+            d.close()
+        if not devices:
+            logger.error("✗ No readable keyboard devices - hotkeys would be off")
+            logger.error("  Fix: sudo usermod -aG input $USER   (then log out and back in)")
+            return False
+        logger.info(f"✓ Hotkeys can read {len(devices)} keyboard device(s) - no root needed")
         return True
     except Exception as e:
-        logger.error(f"✗ keyboard library failed: {e}")
+        logger.error(f"✗ Hotkey backend failed: {e}")
         return False
 
 
@@ -133,6 +188,7 @@ def main():
 
     checks = {
         "Python packages": check_python_packages(),
+        "Platform profile": check_platform(),
         "xdotool (window management)": check_xdotool(),
         "Mouse controls": check_mouse_controls(),
         "Screen grabber": check_grabber(),

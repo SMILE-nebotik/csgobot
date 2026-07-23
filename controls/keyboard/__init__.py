@@ -37,6 +37,7 @@ def _ensure_controls_loaded():
         return
 
     _try_load("xtest", "controls.keyboard.xtest_keyboard", "XTestKeyboardControls")
+    _try_load("uinput", "controls.keyboard.uinput_keyboard", "UInputKeyboardControls")
 
 
 __all__ = [

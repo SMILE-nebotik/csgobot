@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config as botconfig
+import platform_profiles
 from accounts import AccountStore, next_reset_dt
 from accounts.steam import switch_account
 from presets import AGGRESSION_PRESETS, PRESET_LABELS
@@ -140,6 +141,26 @@ def _saved_weights_choice() -> str:
         import json
         data = json.loads(botconfig.GUI_CONFIG_PATH.read_text(encoding="utf-8"))
         return data.get("weights_path", "auto")
+    except Exception:
+        return "auto"
+
+
+def _platform_choices():
+    """(label, value) for the system box - "auto" plus every profile. The
+    detected one is named so it's obvious what auto resolves to."""
+    det = platform_profiles.PROFILES[platform_profiles.detect()]
+    out = [(f"Авто ({det.label})", platform_profiles.AUTO)]
+    for key in platform_profiles.ORDER:
+        p = platform_profiles.PROFILES[key]
+        out.append((p.label, key))
+    return out
+
+
+def _saved_platform() -> str:
+    try:
+        import json
+        data = json.loads(botconfig.GUI_CONFIG_PATH.read_text(encoding="utf-8"))
+        return data.get("platform_mode", "auto")
     except Exception:
         return "auto"
 
@@ -379,11 +400,26 @@ class MainWindow(QMainWindow):
         i = self.aggression_box.findData(_current_aggression())
         if i >= 0: self.aggression_box.setCurrentIndex(i)
 
+        self.platform_box = QComboBox()
+        for label, value in _platform_choices():
+            self.platform_box.addItem(label, userData=value)
+        self._select_data(self.platform_box, _saved_platform())
+        self.platform_box.currentIndexChanged.connect(self._on_platform_changed)
+
         grid = QFormLayout(); grid.setSpacing(10)
+        grid.addRow("Система", self.platform_box)
         grid.addRow("Модель", self.model_box)
         grid.addRow("Режим", self.mode_box)
         grid.addRow("Агресивність", self.aggression_box)
         c_lay.addLayout(grid)
+
+        # Says which capture/mouse/keyboard backends the choice above implies,
+        # and refuses silently-broken combinations (X11 profile on a Wayland
+        # session captures a black screen).
+        self.platform_hint = QLabel(); self.platform_hint.setWordWrap(True)
+        self.platform_hint.setObjectName("sub")
+        c_lay.addWidget(self.platform_hint)
+        self._on_platform_changed()
 
         self.preview_box = QCheckBox("Показувати прев'ю")
         self.preview_box.setChecked(self.cur.preview.enabled)
@@ -593,6 +629,27 @@ class MainWindow(QMainWindow):
         i = box.findData(value)
         box.setCurrentIndex(i if i >= 0 else 0)
 
+    def _on_platform_changed(self) -> None:
+        profile = platform_profiles.resolve(self.platform_box.currentData())
+        problems = platform_profiles.check(profile)
+        try:
+            from grabbers import list_grabbers
+            have = list_grabbers()
+            grabber = next((g for g in profile.grabbers if g in have), "—")
+        except Exception:
+            grabber = "—"
+        info = (f"Захоплення: {grabber} · миша: {profile.mice[0] if profile.mice else '—'}"
+                f" · клавіатура: {profile.keyboards[0] if profile.keyboards else '—'}")
+        if problems:
+            self.platform_hint.setText(
+                f"{info}<br><span style='color:{AMBER}'>⚠ " + "; ".join(problems) + "</span>")
+        else:
+            self.platform_hint.setText(info)
+        # Windows isn't wired up - don't let Play run with it selected.
+        if hasattr(self, "play_btn"):   # not built yet on the first call
+            self.play_btn.setEnabled(profile.supported and
+                                     self.proc.state() == QProcess.NotRunning)
+
     def _update_click_hint(self) -> None:
         n = _click_points_count()
         if n:
@@ -616,6 +673,7 @@ class MainWindow(QMainWindow):
         import json
         data = {
             "weights_path": self.model_box.currentData(),
+            "platform_mode": self.platform_box.currentData(),
             "mission": self.mode_box.currentData(),
             "preview_enabled": self.preview_box.isChecked(),
             "auto_activate_all": self.auto_activate_box.isChecked(),
@@ -628,7 +686,7 @@ class MainWindow(QMainWindow):
     def _toggle_inputs(self, enabled: bool) -> None:
         for w in (self.model_box, self.mode_box, self.preview_box,
                   self.auto_activate_box, self.auto_buy_box, self.debug_box,
-                  self.aggression_box):
+                  self.aggression_box, self.platform_box):
             w.setEnabled(enabled)
 
     def _set_status(self, text: str) -> None:
@@ -674,6 +732,7 @@ class MainWindow(QMainWindow):
         self._toggle_inputs(True)
         self._set_status("Зупинено")
         self._update_click_hint()
+        self._on_platform_changed()   # keeps Play disabled for unsupported profiles
 
     def closeEvent(self, event) -> None:
         if self.proc.state() != QProcess.NotRunning:

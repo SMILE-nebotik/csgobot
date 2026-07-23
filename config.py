@@ -591,11 +591,21 @@ class AppConfig:
     # CAPS LOCK / '\' first. Hotkeys still work on top.
     auto_activate_all: bool = False
 
-    # Grabber settings.
-    # Options: "mss" (cross-platform), "obs_vc" (needs OBS set up),
-    # "dxcam"/"dxcam_capture"/"win32" (Windows only).
+    # Which session we're running under - decides capture/mouse/keyboard
+    # backends together (platform_profiles.py). "auto" sniffs the environment;
+    # the GUI writes an explicit "linux_x11" / "linux_hyprland" here.
+    platform_mode: str = "auto"
+
+    # Grabber settings. Normally left alone: applying the platform profile
+    # overwrites grabber_type with the first backend that actually loads.
+    # Options: "mss" (X11), "xwayland_window"/"wayland_grim" (Wayland),
+    # "obs_vc", "dxcam"/"dxcam_capture"/"win32" (Windows only).
     grabber_type: str = "mss"
     grabber_options: Dict[str, Any] = field(default_factory=dict)
+    # Filled in by _apply_platform_profile; main.py picks backends from these
+    # instead of hardcoding a preference order.
+    mouse_backends: List[str] = field(default_factory=list)
+    keyboard_backends: List[str] = field(default_factory=list)
 
     # Sub-configurations
     capture_region: CaptureRegion = field(default_factory=CaptureRegion)
@@ -684,6 +694,7 @@ def create_default_config() -> AppConfig:
         }
 
     _apply_gui_overrides(config)
+    _apply_platform_profile(config)   # after GUI overrides: they set platform_mode
     _resolve_weights(config)
     return config
 
@@ -736,5 +747,34 @@ def _apply_gui_overrides(config: AppConfig) -> None:
         config.aim.auto_buy.enabled = bool(data["auto_buy_enabled"])
     if "debug_logging" in data:
         config.debug_logging = bool(data["debug_logging"])
+    if "platform_mode" in data:
+        config.platform_mode = data["platform_mode"]
     from presets import apply_preset
     apply_preset(config.aim, data.get("aggression", "medium"))
+
+
+def _apply_platform_profile(config: AppConfig) -> None:
+    """Point capture/mouse/keyboard at the backends this session can use.
+
+    Only the grabber is committed here (it has to be a single name); the mouse
+    and keyboard lists stay as preferences for main.py, which knows which ones
+    actually constructed. An explicitly configured non-default grabber_type is
+    left alone so a manual override still wins.
+    """
+    from platform_profiles import resolve
+
+    profile = resolve(config.platform_mode)
+    config.mouse_backends = list(profile.mice)
+    config.keyboard_backends = list(profile.keyboards)
+
+    if config.grabber_type not in ("mss", "", None):
+        return                       # user picked something specific - respect it
+    from grabbers import list_grabbers
+    available = list_grabbers()
+    for name in profile.grabbers:
+        if name in available:
+            config.grabber_type = name
+            break
+    if config.grabber_type == "xwayland_window":
+        # The grabber has to find the game window itself to read from it.
+        config.grabber_options.setdefault("window_title", config.window_title)

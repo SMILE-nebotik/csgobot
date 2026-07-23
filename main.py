@@ -15,7 +15,7 @@ import time
 from math import hypot
 
 import cv2
-import keyboard
+from controls.hotkeys import HotkeyListener
 
 from config import (
     AppConfig,
@@ -204,47 +204,50 @@ class CS2Bot:
         # Waypoint-record cursor (record-waypoint hotkey walks node names).
         self._record_nodes = None
         self._record_idx = 0
+        self._hotkeys = None
 
         self.processes = []
 
     def _setup_hotkeys(self) -> None:
         """Set up keyboard hotkeys."""
-        keyboard.add_hotkey(
+        hk = self._hotkeys = HotkeyListener()
+        hk.add_hotkey(
             self.config.hotkeys.activation,
             self._toggle_activation,
         )
-        keyboard.add_hotkey(
+        hk.add_hotkey(
             self.config.hotkeys.change_team,
             self._toggle_team,
         )
-        keyboard.add_hotkey(
+        hk.add_hotkey(
             self.config.hotkeys.cycle_weapon,
             self._cycle_weapon,
         )
-        keyboard.add_hotkey(
+        hk.add_hotkey(
             self.config.hotkeys.movement_activation,
             self._toggle_movement,
         )
-        keyboard.add_hotkey(
+        hk.add_hotkey(
             self.config.hotkeys.record_waypoint,
             self._record_waypoint,
         )
-        keyboard.add_hotkey(
+        hk.add_hotkey(
             self.config.hotkeys.learn_map,
             self._learn_map,
         )
-        keyboard.add_hotkey(
+        hk.add_hotkey(
             self.config.hotkeys.record_click,
             self._record_click,
         )
-        keyboard.add_hotkey(
+        hk.add_hotkey(
             self.config.hotkeys.reset_clicks,
             self._reset_clicks,
         )
-        keyboard.add_hotkey(
+        hk.add_hotkey(
             self.config.hotkeys.exit,
             self._shutdown,
         )
+        hk.start()
 
     def _toggle_activation(self) -> None:
         """Toggle bot activation."""
@@ -501,6 +504,8 @@ class CS2Bot:
 
         # Cleanup
         logger.info("Stopping processes...")
+        if getattr(self, "_hotkeys", None):
+            self._hotkeys.stop()
         for p in self.processes:
             p.join(timeout=3)
             if p.is_alive():
@@ -660,21 +665,21 @@ def detection_process(
     max_mouse_x *= 1.5  # headroom for smoothing/correction_poly scaling
     max_mouse_y *= 1.5
 
-    # xtest_relative preferred: injects a real relative motion event, unlike
-    # pynput/pyautogui which warp an absolute position that clamps at screen edges.
+    # Order comes from the platform profile (platform_profiles.py): uinput on
+    # Wayland, xtest_relative on X11 - both inject genuine relative motion,
+    # unlike pynput/pyautogui which warp an absolute position that clamps at
+    # screen edges.
     mouse_backend = None
     from controls.mouse import list_mouse_controls
     available = list_mouse_controls()
+    preferred = list(getattr(config, "mouse_backends", None) or
+                     ["xtest_relative", "pynput", "pyautogui", "win32"])
 
-    if "xtest_relative" in available:
-        mouse_backend = "xtest_relative"
-    elif "pynput" in available:
-        mouse_backend = "pynput"
-    elif "pyautogui" in available:
-        mouse_backend = "pyautogui"
-    elif "win32" in available:
-        mouse_backend = "win32"
-    else:
+    for name in preferred:
+        if name in available:
+            mouse_backend = name
+            break
+    if mouse_backend is None:
         logger.error("No mouse control backend available!")
         stop_event.set()
         return
@@ -695,15 +700,20 @@ def detection_process(
         min_dist=config.movement.human_mouse_min_dist,
         max_substeps=config.movement.human_mouse_max_substeps)
 
-    # Optional: if init fails (no X display/Xlib), auto-reload just stays off.
+    # Optional: if init fails (no X display/Xlib, no uinput), auto-reload just
+    # stays off. Preference order again comes from the platform profile.
     keyboard_ctl = None
-    if "xtest" in list_keyboard_controls():
+    kbd_available = list_keyboard_controls()
+    for name in (getattr(config, "keyboard_backends", None) or ["xtest"]):
+        if name not in kbd_available:
+            continue
         try:
-            keyboard_ctl = get_keyboard_controls("xtest")
-            logger.info("Using keyboard backend: xtest")
+            keyboard_ctl = get_keyboard_controls(name)
+            logger.info(f"Using keyboard backend: {name}")
+            break
         except Exception as e:
-            logger.warning(f"Keyboard control unavailable (auto-reload off): {e}")
-    else:
+            logger.warning(f"Keyboard backend {name} unavailable: {e}")
+    if keyboard_ctl is None:
         logger.warning("No keyboard backend available (auto-reload off)")
     last_reload_time = 0.0
     last_buy_time = 0.0

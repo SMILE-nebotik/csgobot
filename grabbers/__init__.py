@@ -52,6 +52,9 @@ def _ensure_grabbers_loaded():
     _try_load("obs_vc", "grabbers.obs_vc_grabber", "OBSVirtualCameraGrabber")
     _try_load("d3dshot", "grabbers.d3dshot_grabber", "D3DShotGrabber")
     _try_load("screengear", "grabbers.screengear_grabber", "ScreenGearGrabber")
+    # Wayland: mss returns an all-black frame there, these do not.
+    _try_load("xwayland_window", "grabbers.xwayland_window_grabber", "XWaylandWindowGrabber")
+    _try_load("wayland_grim", "grabbers.wayland_grim_grabber", "WaylandGrimGrabber")
 
 
 __all__ = [

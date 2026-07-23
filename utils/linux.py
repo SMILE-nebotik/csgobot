@@ -171,9 +171,15 @@ def get_screen_size() -> Tuple[int, int]:
                 width, height = dims.split('x')
                 return (int(width), int(height))
 
-        # Fallback to common resolution
-        return (1920, 1080)
-
     except (subprocess.CalledProcessError, FileNotFoundError, ValueError):
-        # Fallback to common resolution
+        pass
+
+    # xdpyinfo is often not installed; ask the X server directly rather than
+    # returning a guess that silently misplaces every absolute click.
+    try:
+        from Xlib import display
+        screen = display.Display().screen()
+        return (screen.width_in_pixels, screen.height_in_pixels)
+    except Exception:
+        logger.warning("Could not determine screen size - assuming 1920x1080")
         return (1920, 1080)
