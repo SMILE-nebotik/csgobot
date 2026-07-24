@@ -14,7 +14,11 @@ class DXCamGrabber(BaseGrabber):
 
     def initialize(self, **kwargs: Any) -> None:
         import dxcam
-        self._camera = dxcam.create()
+        # Explicit BGRA - the shared frame buffer is allocated for exactly
+        # (h, w, 4) BGRA (main.py, matching mss's own output); dxcam's
+        # default output_color is RGB, which would silently swap red/blue
+        # instead of erroring.
+        self._camera = dxcam.create(output_color="BGRA")
 
     def get_image(self, grab_area: Dict[str, int]) -> Optional[np.ndarray]:
         if self._camera is None:

@@ -74,12 +74,14 @@ PROFILES = {
     ),
     WINDOWS: PlatformProfile(
         key=WINDOWS,
-        label="Windows 11 (ще не зроблено)",
+        label="Windows 10/11",
+        # dxcam needs a real GPU/driver (DXGI desktop duplication) - falls
+        # back to plain GDI (win32) then mss if it can't load or init.
         grabbers=["dxcam_capture", "dxcam", "win32", "mss"],
         mice=["win32", "pydirectinput", "pyautogui"],
-        keyboards=[],
+        keyboards=["win32"],
         window_backend="win32",
-        supported=False,
+        supported=True,
     ),
 }
 
@@ -129,6 +131,18 @@ def check(profile: PlatformProfile) -> List[str]:
     if profile.key == LINUX_X11 and os.environ.get("XDG_SESSION_TYPE") == "wayland":
         problems.append("сесія насправді Wayland — захоплення екрана дасть "
                         "чорний кадр, обери профіль Hyprland")
+    if profile.key == WINDOWS:
+        for mod in ("win32api", "win32gui"):
+            try:
+                __import__(mod)
+            except ImportError:
+                problems.append(f"pywin32 не встановлено ({mod} не імпортується) - "
+                                f"pip install pywin32")
+                break
+        try:
+            import keyboard  # noqa: F401 - controls/hotkeys/win32_hotkeys.py needs this
+        except ImportError:
+            problems.append("пакет keyboard не встановлено - хоткеї працювати не будуть")
     return problems
 
 

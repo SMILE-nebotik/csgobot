@@ -7,6 +7,11 @@ from typing import Dict, Any, Optional, Tuple, List
 # Optional overrides from gui.py; missing/broken file = no overrides.
 GUI_CONFIG_PATH = Path(__file__).resolve().parent / "gui_config.json"
 
+# AppConfig.cs2_install_dir's default - named so _apply_platform_profile can
+# tell "untouched default" apart from a path the user actually set, without
+# duplicating the literal string in two places.
+_DEFAULT_LINUX_CS2_DIR = "~/.local/share/Steam/steamapps/common/Counter-Strike Global Offensive"
+
 
 class Team(Enum):
     CT = "ct"
@@ -609,7 +614,7 @@ class AppConfig:
     # Used to auto-sync gsi/gamestate_integration_cs2bot.cfg into CS2's own
     # cfg folder on startup (main.py::_sync_gsi_cfg), so an edit here always
     # actually reaches the game.
-    cs2_install_dir: str = "~/.local/share/Steam/steamapps/common/Counter-Strike Global Offensive"
+    cs2_install_dir: str = _DEFAULT_LINUX_CS2_DIR
 
     # GUI checkbox "Показувати всі логи (debug)". False = INFO+ only
     # (activation, shots, buys, map switches). True = DEBUG too (per-frame
@@ -810,6 +815,7 @@ def _apply_platform_profile(config: AppConfig) -> None:
     actually constructed. An explicitly configured non-default grabber_type is
     left alone so a manual override still wins.
     """
+    import platform_profiles
     from platform_profiles import resolve
 
     profile = resolve(config.platform_mode)
@@ -827,3 +833,17 @@ def _apply_platform_profile(config: AppConfig) -> None:
     if config.grabber_type == "xwayland_window":
         # The grabber has to find the game window itself to read from it.
         config.grabber_options.setdefault("window_title", config.window_title)
+
+    # cs2_install_dir defaults to the Linux Steam path - useless as-is on
+    # Windows, and unlike Linux there's no single fixed location (Steam
+    # itself moves, and CS2 may live in a different library on another
+    # drive). Only overridden when it's still the untouched default, so a
+    # manually-set path is never clobbered.
+    if profile.key == platform_profiles.WINDOWS and config.cs2_install_dir == _DEFAULT_LINUX_CS2_DIR:
+        try:
+            import win32_steam
+            found = win32_steam.find_cs2_install_dir()
+            if found:
+                config.cs2_install_dir = found
+        except Exception:
+            pass  # _sync_gsi_cfg/steam launch just skip gracefully if this stays wrong

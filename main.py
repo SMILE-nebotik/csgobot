@@ -1846,10 +1846,52 @@ def preview_process(
     logger.info("Stopped")
 
 
+def _set_dpi_aware() -> None:
+    """Declare this process per-monitor DPI aware, once, before anything
+    touches a window rect/cursor position/GDI capture.
+
+    An un-declared process gets its GetWindowRect/GetCursorPos/BitBlt calls
+    silently scaled by Windows' DPI virtualization shim, so on any display
+    running above 100% scaling the capture region and absolute mouse
+    coordinates would be off by exactly that factor - the same class of bug
+    physical-vs-logical-pixel mismatch that took real debugging to track down
+    on Linux/Hyprland this session (see platform_profiles.py's scale
+    handling). Cheaper to just declare it upfront here than rediscover that
+    the hard way on Windows.
+    """
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()   # older Windows fallback
+        except Exception as e:
+            logger.warning(f"Could not set DPI awareness - capture/mouse "
+                           f"coordinates may be off on a scaled display: {e}")
+
+
 def _launch_steam_uri(uri: str) -> None:
     """Launch via the steam binary directly (xdg-open is unreliable across
-    distros). Drops from root (needed for the keyboard hotkey lib) to
-    SUDO_USER via `sudo -u` since Steam runs as the desktop user."""
+    distros)."""
+    if sys.platform == "win32":
+        # No root/SUDO_USER concept on Windows - os.geteuid() doesn't even
+        # exist there. Steam isn't normally on PATH either, so fall back to
+        # the registry lookup (win32_steam.py) before giving up.
+        steam_bin = shutil.which("steam") or shutil.which("steam.exe")
+        if not steam_bin:
+            try:
+                import win32_steam
+                steam_bin = win32_steam.find_steam_exe()
+            except Exception:
+                steam_bin = None
+        if not steam_bin:
+            logger.warning("Could not find steam.exe - is Steam installed?")
+            return
+        subprocess.Popen([steam_bin, uri])
+        return
+
+    # Linux: drop from root (needed for the keyboard hotkey lib) to
+    # SUDO_USER via `sudo -u` since Steam runs as the desktop user.
     steam_bin = shutil.which("steam") or "/usr/bin/steam"
     cmd = [steam_bin, uri]
     if os.geteuid() == 0:
@@ -1945,6 +1987,15 @@ def main() -> int:
     os.environ["CS2BOT_DEBUG"] = "1" if config.debug_logging else "0"
     logging.getLogger().setLevel(logging.DEBUG if config.debug_logging else logging.INFO)
     if sys.platform.startswith("linux"):
+        _sync_gsi_cfg(config)
+        _ensure_cs2_running(config)
+    elif sys.platform == "win32":
+        _set_dpi_aware()
+        # Both reused as-is: _sync_gsi_cfg is just path joins (cs2_install_dir
+        # is resolved per-OS in config.py::_apply_platform_profile), and
+        # _ensure_cs2_running only calls the already-cross-platform
+        # get_window_rect_safe/_launch_steam_uri - nothing Linux-specific in
+        # either despite the names.
         _sync_gsi_cfg(config)
         _ensure_cs2_running(config)
 

@@ -44,7 +44,11 @@ class Win32Grabber(BaseGrabber):
         win32gui.ReleaseDC(hwin, hwindc)
         win32gui.DeleteObject(bmp.GetHandle())
 
-        return img[:, :, :3]
+        # GDI's CreateCompatibleBitmap is 4 bytes/pixel (BGRX) at the desktop's
+        # bit depth (32bpp on any modern Windows) - the shared frame buffer is
+        # allocated for exactly (h, w, 4) BGRA (main.py, matching mss's own
+        # output), so this must stay 4 channels, not get sliced to 3.
+        return img
 
     def get_image(self, grab_area: Dict[str, int]) -> Optional[np.ndarray]:
         region = (

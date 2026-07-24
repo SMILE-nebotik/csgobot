@@ -11,22 +11,35 @@ after which this is fully automatic. Nothing here can bypass that.
 import os
 import shutil
 import subprocess
+import sys
 import time
 from typing import Callable, Optional
 
 CS2_URI = "steam://rungameid/730"
 Logger = Callable[[str], None]
+_WIN = sys.platform == "win32"
 
 
 def _steam_bin() -> str:
+    if _WIN:
+        found = shutil.which("steam") or shutil.which("steam.exe")
+        if found:
+            return found
+        try:
+            import win32_steam
+            found = win32_steam.find_steam_exe()
+        except Exception:
+            found = None
+        return found or r"C:\Program Files (x86)\Steam\steam.exe"
     return shutil.which("steam") or "/usr/bin/steam"
 
 
 def _run(args, log: Logger) -> None:
-    """Run a steam command, dropping root -> desktop user (Steam runs as the
-    user, but the bot may run as root for the keyboard hotkey lib)."""
+    """Run a steam command. On Linux, drops root -> desktop user (Steam runs
+    as the user, but the bot may run as root for the keyboard hotkey lib) -
+    meaningless on Windows, which has no such split."""
     cmd = [_steam_bin(), *args]
-    if os.geteuid() == 0:
+    if not _WIN and os.geteuid() == 0:
         target = os.environ.get("SUDO_USER")
         if not target:
             log("[steam] запущено від root без SUDO_USER — не дістатися до Steam користувача")
@@ -37,6 +50,11 @@ def _run(args, log: Logger) -> None:
 
 
 def _steam_running() -> bool:
+    if _WIN:
+        # tasklist is a standard built-in - no extra dependency needed.
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq steam.exe"],
+                             capture_output=True, text=True).stdout
+        return "steam.exe" in out.lower()
     return subprocess.run(["pgrep", "-x", "steam"],
                           capture_output=True).returncode == 0
 

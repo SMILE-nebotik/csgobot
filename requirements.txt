@@ -2,15 +2,29 @@
 numpy>=1.21.0
 opencv-python>=4.5.0
 torch>=1.9.0
+# Only used as an optional fallback in tools/calibrate_*.py now - hotkeys
+# (controls/hotkeys.py) moved to evdev so the bot no longer needs root.
 keyboard>=0.13.5
 
 # YOLO
 ultralytics>=8.0.0
 
 # Screen capture options (install based on your needs)
-mss>=6.1.0
+# >=10.0.0: grabbers/xwayland_window_grabber.py (Wayland - captures the game
+# window directly since mss's root-window grab is black under Wayland) reaches
+# into mss's internal XCB implementation (_impl.drawable*, Visualid) that only
+# exists in the current XCB/MIT-SHM backend, not the older Xlib one.
+mss>=10.0.0
 # dxcam  # Windows only, GPU accelerated
 # pygrabber  # For OBS Virtual Camera
+
+# Linux input, Wayland-capable (controls/mouse/uinput_mouse.py,
+# controls/keyboard/uinput_keyboard.py, controls/hotkeys.py) - the only path
+# that reaches a Wayland compositor at all; also what grabbers/
+# xwayland_window_grabber.py and platform_profiles.py use to find/read the
+# game window on X11 and XWayland.
+evdev>=1.9.0
+python-xlib>=0.33
 
 # Mouse control (Windows)
 pywin32>=300

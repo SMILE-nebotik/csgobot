@@ -17,7 +17,9 @@ class DXCamCaptureGrabber(BaseGrabber):
 
     def initialize(self, **kwargs: Any) -> None:
         import dxcam
-        self._camera = dxcam.create()
+        # Explicit BGRA - see dxcam_grabber.py for why this can't be left at
+        # dxcam's default (RGB, which would silently swap red/blue).
+        self._camera = dxcam.create(output_color="BGRA")
 
     def _start_capture(self, grab_area: Dict[str, int]) -> None:
         if self._camera is None:
