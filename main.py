@@ -100,6 +100,35 @@ def _counter_strafe(keyboard_ctl, moving_keys: set, hold_ms: float) -> None:
             keyboard_ctl.tap(opp, hold_ms=hold_ms)
 
 
+def _apply_nav_yaw(mouse, yaw: int, substeps: int, delay_s: float) -> None:
+    """Deliver one nav-tick's already-decided yaw as several equal writes
+    instead of one lump delta - the total is identical, only its timing
+    within the tick changes (see nav_mouse_substeps in config.py). Straight
+    equal steps, no curve/randomness - that's WindMouse's job for one-shot
+    gestures, and stacking it here previously caused visible wobble.
+
+    Actual step count is capped at abs(yaw): splitting e.g. yaw=2 into more
+    than 2 integer pieces just makes most of them zero, which paid the full
+    sleep cost while still dumping everything in the one non-zero step -
+    defeating the point on exactly the small, steady-walking yaws this is
+    most commonly asked to smooth.
+    """
+    if not yaw:
+        return
+    n = min(substeps, abs(yaw))
+    if n <= 1:
+        mouse.move_relative(int(yaw), 0)
+        return
+    base = yaw // n
+    rem = yaw - base * n             # folded into the last step so the sum
+    for i in range(n):               # still lands exactly on `yaw`, no drift
+        step = base + (rem if i == n - 1 else 0)
+        if step:
+            mouse.move_relative(int(step), 0)
+        if i < n - 1:
+            time.sleep(delay_s)
+
+
 # Level comes from CS2BOT_DEBUG (set in main() before subprocess spawns) -
 # forkserver children re-import this module fresh and don't share the
 # parent's config object, but do inherit its environment.
@@ -1485,10 +1514,15 @@ def detection_process(
             # Height goes to the navigator separately: it tells apart navmesh
             # areas stacked on the same radar spot (different floors).
             world_z = gsi_pos[2] if (gsi_pos is not None and gsi_fresh) else None
+            # Tells the navigator's stuck-detector whether radar_pos is an
+            # exact GSI float or the noisier pixel-tracked blip - see
+            # stuck_secs_image_mult in config.py.
+            pos_is_exact = False
             if gsi_pos is not None and gsi_fresh:
                 gsi_radar_pos = world_to_radar_frac(current_map, gsi_pos[0], gsi_pos[1])
                 if gsi_radar_pos is not None:
                     radar_pos = gsi_radar_pos
+                    pos_is_exact = True
                     if gsi_fwd is not None:
                         facing_deg = world_forward_to_facing_deg(gsi_fwd[0], gsi_fwd[1])
                     logger.debug(f"POS source=GSI map={current_map} radar_pos={radar_pos} facing={facing_deg}")
@@ -1517,7 +1551,8 @@ def detection_process(
                              ("menu" if not in_match else "idle"))))
             else:
                 cmd = navigator.update(radar_pos, time.perf_counter(),
-                                       facing_deg=facing_deg, world_z=world_z)
+                                       facing_deg=facing_deg, world_z=world_z,
+                                       pos_is_exact=pos_is_exact)
                 _apply_keys(keyboard_ctl, held_keys, cmd.keys)
                 if cmd.yaw:
                     # RAW mouse, not human_mouse - this is a per-frame
@@ -1525,8 +1560,14 @@ def detection_process(
                     # Routing it through WindMouse too caused two independent
                     # smoothers fighting each other (visible as camera wobble
                     # mid turn-in-place). human_mouse stays for the damage-scan
-                    # sweep, a real one-shot gesture.
-                    mouse.move_relative(int(cmd.yaw), 0)
+                    # sweep, a real one-shot gesture. _apply_nav_yaw only
+                    # splits this same decided delta into equal writes so the
+                    # view doesn't hold still for several rendered CS2 frames
+                    # then jump - the total per tick (and so the navigator's
+                    # own turn timing) is unchanged.
+                    _apply_nav_yaw(mouse, int(cmd.yaw),
+                                  config.movement.nav_mouse_substeps,
+                                  config.movement.nav_mouse_substep_delay_s)
                 last_move_keys = set(cmd.keys) & set(_OPPOSITE_KEY)
                 was_navigating = True
                 nav_state = cmd.state

@@ -414,7 +414,18 @@ class MovementConfig:
     facing_flip_reject_deg: float = 110.0  # ignore one-frame ~flips bigger than this
     steer_deadzone_deg: float = 7.0  # |error| below this -> no yaw (kills jitter)
     turn_hysteresis_deg: float = 18.0  # exit turn-in-place this far below the enter threshold
-    yaw_smooth: float = 0.45         # EMA on mouse yaw -> smooth (non-jerky) turns
+    # EMA on mouse yaw -> smooth (non-jerky) turns. Tried twice to make this
+    # smoother without touching the tight-corner maps: a lower fixed value
+    # (0.45 -> 0.35/0.40/0.42/0.43) and an adaptive blend that went easy on
+    # small corrections and snappy on big ones (scaled by |yaw| vs.
+    # max_turn_per_frame, two saturation points tried). Every variant helped
+    # some maps (cache/mirage/dust2/cs_office) but made ancient/vertigo/train
+    # measurably worse (wall-hits +20-170%) - a higher gain doesn't just turn
+    # faster there, it also amplifies noise/overshoot in the steer signal
+    # near corners (the route "carrot" jumping between points). Reverted to
+    # the flat, validated value rather than ship a plausible-looking config
+    # that demonstrably scrapes walls on the maps that most need to avoid it.
+    yaw_smooth: float = 0.45
     # Big one-frame radar-position jump = death/respawn/teleport -> throw
     # away the stale route and rebuild from the new spot.
     reset_jump_frac: float = 0.15
@@ -432,6 +443,19 @@ class MovementConfig:
     # the default minimap size) or ordinary quantisation reads as "frozen".
     stuck_move_frac: float = 0.008      # ~2 radar px; below this = "not moving"
     stuck_secs: float = 0.60            # that still, this long -> jump+strafe
+    # Multiplies stuck_secs ONLY when pos came from the pixel-tracked minimap
+    # blip instead of GSI's exact world position (Navigator.update's
+    # pos_is_exact=False). That path's precision is capped by how many pixels
+    # the minimap spans in the capture, which shrinks with the capture window.
+    # Measured on a live de_dust2 session at a reduced window: genuine,
+    # uninterrupted forward walking covered only ~0.0071 radar-frac/s, under
+    # stuck_move_frac/stuck_secs's implied 0.0133/s - flagged "stuck" and
+    # rerouted while actually moving fine. Widening stuck_secs globally was
+    # tried and measured WORSE on every map in tools/sim_navigator.py (a
+    # longer fuse also means genuine wall-stuck sits unrecovered longer) - the
+    # simulator feeds exact positions, so it never hits this path and its
+    # numbers are unaffected by this multiplier.
+    stuck_secs_image_mult: float = 2.0
     recover_secs: float = 0.30          # how long a recovery attempt lasts
     # Recovery attempts (since the last real route advance) that skip the jump
     # and only strafe. 0 = jump immediately, which measured best: delaying it
@@ -465,6 +489,21 @@ class MovementConfig:
     # instead of curving it (not worth curving a tiny nudge).
     human_mouse_min_dist: float = 60.0
     human_mouse_max_substeps: int = 14
+
+    # Splits each navigation tick's already-decided yaw into several equal,
+    # straight-line mouse writes instead of one lump delta - purely about
+    # HOW that same total gets delivered, not what gets decided. The bot's
+    # decision loop (~10-25ms/tick depending on capture size) is usually
+    # slower than CS2's own render rate, so one instant delta per tick holds
+    # the view still for several rendered frames then jumps - substepping
+    # spreads it so each rendered frame gets a proportional slice instead.
+    # Deliberately NOT curved/randomized like HumanMouse/WindMouse above -
+    # that's for one-shot gestures (damage-scan) and stacking it onto a
+    # per-frame convergence signal caused visible wobble in testing. This
+    # only splits a number into equal pieces; the total per tick, and so the
+    # navigator's own turn timing, is unchanged.
+    nav_mouse_substeps: int = 3       # 1 = disabled (old single-write behaviour)
+    nav_mouse_substep_delay_s: float = 0.0015
     # Occasional brief strafe drift while walking straight, so the path
     # isn't a perfect line - keyboard only, never touches the mouse.
     human_walk_wobble: bool = True

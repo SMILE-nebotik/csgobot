@@ -447,7 +447,10 @@ class MapNavigator:
             self._last_stuck_pos = pos
             self._stuck_since = now
             return False
-        return (now - self._stuck_since) >= self.cfg.stuck_secs
+        budget = self.cfg.stuck_secs
+        if not getattr(self, "_pos_is_exact", True):
+            budget *= self.cfg.stuck_secs_image_mult
+        return (now - self._stuck_since) >= budget
 
     def _reset_stuck(self, pos, now: float):
         """Clear the stall timer (used whenever we're deliberately not walking
@@ -458,7 +461,8 @@ class MapNavigator:
     # ---- main ----
     def update(self, pos: Tuple[float, float], now: float,
                facing_deg: Optional[float] = None,
-               world_z: Optional[float] = None) -> NavCommand:
+               world_z: Optional[float] = None,
+               pos_is_exact: bool = True) -> NavCommand:
         """facing_deg: the player's true facing from the radar FOV cone
         (MinimapReader.read_facing). When available it's used directly for
         steering - far more reliable than inferring heading from blip motion,
@@ -468,8 +472,22 @@ class MapNavigator:
 
         world_z: player height from GSI, used to tell apart mesh areas that
         overlap on the flat radar. Optional - area tracking already handles
-        most of it, this just makes it exact."""
+        most of it, this just makes it exact.
+
+        pos_is_exact: False when pos came from the pixel-tracked minimap blip
+        instead of GSI's exact world position (GSI missing/stale, or the map
+        has no radar calibration). That path's precision is capped by how many
+        physical pixels the minimap spans in the capture, which shrinks with
+        the capture window - measured on a live de_dust2 session at a reduced
+        window size: genuine, uninterrupted forward walking only covered
+        ~0.0071 radar-frac/s, well under stuck_move_frac/stuck_secs's implied
+        0.0133/s, so it was flagged "stuck" and rerouted while actually moving
+        fine. stuck_secs_image_mult widens the time budget only on this noisy
+        path; GSI-fed positions (exact floats, this project's simulator
+        included) are untouched, so nothing already validated there changes.
+        """
         self._world_z = world_z
+        self._pos_is_exact = pos_is_exact
         # Death / respawn / teleport: a big one-frame jump in radar position
         # means we've been moved (and the route is now stale + heading garbage).
         # Throw everything away so we rebuild fresh from the new position -
@@ -507,8 +525,20 @@ class MapNavigator:
             geometry. A jump frees the bot most of the time; the half-max turn
             shimmies off the wall instead of spinning. The turn follows the
             strafe side, so the view goes where the body is going - a fixed
-            turn direction fought the strafe on every other episode."""
+            turn direction fought the strafe on every other episode.
+
+            Forward pressure is what unstuck it from a low crate lip in
+            testing, but it's exactly wrong for a corner: pushing "w" into a
+            wall that's dead ahead just re-jams the same collision every
+            recovery frame, which is why a bot cornered between two walls sat
+            ping-ponging strafe-left/strafe-right for seconds without moving.
+            So once forward+strafe+jump has already failed once (attempts
+            keep climbing = no real progress happened), stop pushing into
+            whatever is ahead and back away from it instead.
+            """
             keys = base_keys | {self._recover_side}
+            if self._recover_attempts >= 2:
+                keys = (keys - {"w"}) | {"s"}
             if (getattr(self.cfg, "recover_jump", True)
                     and self._recover_attempts
                     > getattr(self.cfg, "recover_jump_after_episodes", 0)):
