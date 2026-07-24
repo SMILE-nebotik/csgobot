@@ -242,9 +242,10 @@ def main():
         logger.warning("⚠ Some checks failed. Fix the issues above before running.")
 
     logger.info("\nTo run the bot:")
-    logger.info("  cd ~/work/csgobot")
+    logger.info("  cd ~/work/cs2bot")
     logger.info("  source venv/bin/activate")
-    logger.info("  python run.py")
+    logger.info("  python gui.py  # recommended")
+    logger.info("  # or: python main.py")
 
     return 0 if passed == total else 1
 
