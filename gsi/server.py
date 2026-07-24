@@ -1,18 +1,3 @@
-"""Valve Game State Integration (GSI) listener.
-
-CS2, when configured with a gamestate_integration_*.cfg (see
-gsi/gamestate_integration_cs2bot.cfg), POSTs the current game state as JSON
-to a local HTTP endpoint several times a second. This reads the ACTIVE
-weapon and its ammo straight from that feed - exact, no computer vision, no
-memory reading, fully offline. We use it to:
-  - pick the right recoil pattern automatically (shared_state["weapon"]),
-  - drive auto-reload (shared_state["ammo_clip"]/"ammo_reserve"),
-  - show weapon/ammo in the preview overlay.
-
-Runs as its own process (parse_and_store writes into the multiprocessing
-Manager dict shared with the detection/preview processes).
-"""
-
 import json
 import logging
 import time
@@ -26,16 +11,6 @@ _missing_pos_logged = False  # one-shot diagnostic flag, see parse_player_positi
 
 
 def parse_active_weapon(payload: dict) -> Optional[Tuple[str, int, int, bool]]:
-    """Extract (weapon_name, ammo_clip, ammo_reserve, reloading) for the
-    weapon the player currently has out, or None if the payload has no
-    usable weapon info (e.g. a heartbeat, or spectating with no data).
-    weapon_name is the canonical short name for WHATEVER weapon is out
-    (gsi_weapon_to_name covers every CS2 weapon, not just the ones with a
-    recoil pattern) - callers check RecoilManager.has_pattern() separately.
-
-    The active weapon is the one entry in player.weapons whose state is
-    "active" or "reloading" (holstered weapons are ignored).
-    """
     player = payload.get("player")
     if not isinstance(player, dict):
         return None
@@ -70,11 +45,6 @@ _PRIMARY_TYPES = {"Rifle", "SniperRifle", "Submachine Gun", "Shotgun", "Machine 
 
 
 def player_has_primary(payload: dict) -> Optional[bool]:
-    """True if player.weapons has a PRIMARY weapon (rifle/smg/shotgun/sniper/
-    mg - NOT the pistol everyone always has), in any state (holstered while
-    the knife is out still counts - don't trigger auto-buy just because the
-    player switched to the knife). None if the payload has no weapons info
-    (e.g. a heartbeat)."""
     player = payload.get("player")
     if not isinstance(player, dict):
         return None
@@ -88,14 +58,6 @@ def player_has_primary(payload: dict) -> Optional[bool]:
 
 
 def parse_player_position(payload: dict) -> Optional[Tuple[float, float, float, float, float, float]]:
-    """(x, y, z, forward_x, forward_y, forward_z) from GSI's "player_position"
-    component, or None if disabled in the cfg or missing this packet. Both
-    fields are Valve's comma-separated-string format, not JSON arrays.
-
-    Exact world position from the engine, not a CV guess off the radar image -
-    main.py prefers it when available (fixes 2D-radar ambiguity between
-    overlapping-but-different-height areas, e.g. dust2 "short" above CT spawn).
-    """
     player = payload.get("player")
     if not isinstance(player, dict):
         return None
@@ -174,21 +136,18 @@ def run_gsi_server(shared_state: dict, stop_event, config) -> None:
                 hp = ps.get("health")
                 if hp is not None:
                     shared_state["health"] = int(hp)
-                # Player activity + map name: game-authoritative answer to
-                # "am I in a match, and which map?"
-                # gsi_activity is sticky - only overwrite when the payload
-                # actually has it, since some packets briefly omit it (e.g.
-                # observing a teammate) without the match actually ending.
-                # A real menu packet still explicitly reports activity="menu".
-                # gsi_map is NOT sticky - it's genuinely absent in the menu.
+                # Player activity (idle, running, etc) - drives the "is the player moving" logic.
                 player = payload.get("player") or {}
                 activity = player.get("activity")
                 if activity is not None:
                     shared_state["gsi_activity"] = activity
+
+                team = player.get("team")
+                if team is not None:
+                    shared_state["gsi_team"] = team
                 map_obj = payload.get("map") or {}
                 shared_state["gsi_map"] = map_obj.get("name")
                 # Drives the DM bonus-weapon key press (main.py) - gated on
-                # this because that key drops your weapon in any other mode.
                 shared_state["gsi_mode"] = map_obj.get("mode")
             except Exception as e:  # never let one bad packet kill the server
                 logger.debug(f"GSI parse error: {e}")
@@ -207,7 +166,7 @@ def run_gsi_server(shared_state: dict, stop_event, config) -> None:
     shared_state["gsi_alive"] = False
     try:
         while not stop_event.is_set():
-            httpd.handle_request()  # bounded by httpd.timeout, so stop_event is checked
+            httpd.handle_request()
     finally:
         httpd.server_close()
         logger.info("GSI stopped")

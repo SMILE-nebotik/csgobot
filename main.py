@@ -188,6 +188,7 @@ class CS2Bot:
             "gsi_activity": None,   # "playing" | "menu" | "textinput" | None
             "gsi_map": None,        # e.g. "de_dust2", or None outside a match
             "gsi_mode": None,       # e.g. "deathmatch"/"competitive", or None
+            "gsi_team": None,       # "CT" | "T" | None - live, tracks halftime swaps
             # Exact world position/facing from GSI's player_position
             # component (needs the cfg installed + CS2 restarted). None if
             # that component isn't enabled.
@@ -934,9 +935,26 @@ def detection_process(
             burst_ms = (time.perf_counter() - shot_burst_start) * 1000.0
             prefer_head_now = burst_ms < config.aim.tap_burst_ms
 
-        # Update team from shared state
-        current_team_str = state.get("team", "ct")
-        target_selector.config.current_team = Team(current_team_str)
+        # Team filter for aim targeting - resolved every frame, cheap (a dict
+        # read + an enum lookup), no extra capture/inference work involved.
+        #
+        # DM mixes everyone on one side against everyone else, so a team
+        # filter would just mean ignoring half the lobby - always ALL there,
+        # regardless of anything picked in the GUI or toggled with ctrl+t.
+        #
+        # In an actual team mode, prefer GSI's live player.team: it's the
+        # game's own answer to "which side am I on right now" and follows a
+        # halftime swap automatically, which a one-time GUI pick or a manual
+        # ctrl+t toggle can't. Falls back to the manual pick only when GSI
+        # hasn't reported a team yet (e.g. GSI cfg not installed).
+        if config.movement.mission == "patrol":
+            target_selector.config.current_team = Team.ALL
+        else:
+            gsi_team = state.get("gsi_team")
+            if gsi_team in ("CT", "T"):
+                target_selector.config.current_team = Team(gsi_team.lower())
+            else:
+                target_selector.config.current_team = Team(state.get("team", "ct"))
 
         # set_weapon() always updates the active weapon (even with no pattern)
         # so a previous weapon's recoil pattern can't linger; its return value
