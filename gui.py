@@ -1,5 +1,6 @@
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -16,19 +17,24 @@ from PySide6.QtWidgets import (
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config as botconfig
+import i18n
 import platform_profiles
+import stats
 from accounts import AccountStore, next_reset_dt
 from accounts.steam import switch_account
-from presets import AGGRESSION_PRESETS, PRESET_LABELS
+from i18n import tr
+from presets import AGGRESSION_PRESETS
 
 ROOT = Path(__file__).resolve().parent
 MAPS_DIR = ROOT / "movement" / "maps"
 CLICKS_FILE = MAPS_DIR / "launch_clicks.txt"
+DEVELOPER = "SMILE"
 GAME_MODES = [
-    ("DM", "patrol"),
-    ("5v5 (в розробці)", "rush_a"),
-    ("2v2 (в розробці)", "rush_a"),
+    ("mode_dm", "patrol"),
+    ("mode_5v5", "rush_a"),
+    ("mode_2v2", "rush_a"),
 ]
+AGGRESSION_KEYS = {"calm": "aggr_calm", "medium": "aggr_medium", "aggressive": "aggr_aggressive"}
 
 # --- palette --------------------------------------------------------------
 BG = "#0f1115"; SURFACE = "#171a21"; CARD = "#1c2029"; RAISED = "#232838"
@@ -38,7 +44,9 @@ ACCENT = "#6ea8ff"; GREEN = "#3ddc84"; RED = "#ff5c5c"; AMBER = "#f5b445"
 STYLE = f"""
 * {{ font-size: 13px; color: {TEXT}; }}
 QMainWindow, QWidget#root {{ background: {BG}; }}
+QDialog {{ background: {SURFACE}; }}
 QLabel {{ background: transparent; }}
+QFormLayout QLabel {{ color: {MUTED}; }}
 
 /* sidebar */
 QWidget#sidebar {{ background: {SURFACE}; border-right: 1px solid {BORDER}; }}
@@ -100,6 +108,14 @@ QTextEdit#log {{ background: #0b0d11; border: 1px solid {BORDER}; border-radius:
 /* status pill */
 QLabel#pill {{ padding: 5px 12px; border-radius: 11px; font-weight: 700;
     background: #23372a; color: {GREEN}; }}
+
+/* about page */
+QLabel#aboutName {{ font-size: 28px; font-weight: 800; }}
+QLabel#aboutTag {{ color: {MUTED}; font-size: 13px; }}
+QLabel#statValue {{ font-size: 22px; font-weight: 800; color: {ACCENT}; }}
+QLabel#statLabel {{ color: {MUTED}; font-size: 11px; font-weight: 700;
+    text-transform: uppercase; letter-spacing: 1px; }}
+QFrame#logoDot {{ background: {GREEN}; border-radius: 28px; }}
 """
 
 
@@ -115,11 +131,12 @@ def _shadow(w, blur=26, dy=6, alpha=120):
 def _card(title=None):
     frame = QFrame(); frame.setObjectName("card")
     lay = QVBoxLayout(frame); lay.setContentsMargins(16, 14, 16, 16); lay.setSpacing(10)
+    title_lbl = None
     if title:
-        t = QLabel(title); t.setObjectName("cardTitle")
-        lay.addWidget(t)
+        title_lbl = QLabel(title); title_lbl.setObjectName("cardTitle")
+        lay.addWidget(title_lbl)
     _shadow(frame)
-    return frame, lay
+    return frame, lay, title_lbl
 
 
 # --- model discovery (unchanged behaviour) --------------------------------
@@ -130,8 +147,9 @@ def _model_choices():
         found = discover(models_dir, botconfig.DetectorConfig().class_names, root=ROOT)
         best = pick_best(models_dir, botconfig.DetectorConfig().class_names, root=ROOT)
     except Exception as e:
-        return [(f"(не вдалось прочитати моделі: {e})", "auto")]
-    auto_label = ("Авто — найкраща" + (f" (зараз {Path(best).name})" if best else " (моделей не знайдено)"))
+        return [(tr("model_read_error", e=e), "auto")]
+    suffix = tr("model_now", name=Path(best).name) if best else tr("model_none_found")
+    auto_label = tr("model_auto_best") + suffix
     found.sort(key=lambda m: (m.fmt != ".engine", -m.fitness))
     return [(auto_label, "auto")] + [(m.label, m.path) for m in found]
 
@@ -149,7 +167,7 @@ def _platform_choices():
     """(label, value) for the system box - "auto" plus every profile. The
     detected one is named so it's obvious what auto resolves to."""
     det = platform_profiles.PROFILES[platform_profiles.detect()]
-    out = [(f"Авто ({det.label})", platform_profiles.AUTO)]
+    out = [(tr("auto_prefix", label=det.label), platform_profiles.AUTO)]
     for key in platform_profiles.ORDER:
         p = platform_profiles.PROFILES[key]
         out.append((p.label, key))
@@ -175,6 +193,16 @@ def _current_aggression() -> str:
         return "medium"
 
 
+def _saved_language() -> str:
+    try:
+        import json
+        data = json.loads(botconfig.GUI_CONFIG_PATH.read_text(encoding="utf-8"))
+        lang = data.get("language", "uk")
+        return lang if lang in dict(i18n.LANGS) else "uk"
+    except Exception:
+        return "uk"
+
+
 def _click_points_count() -> int:
     if not CLICKS_FILE.exists():
         return 0
@@ -193,16 +221,23 @@ def _fmt_dt(iso: str | None) -> str:
 def _fmt_left(target: datetime) -> str:
     secs = int((target - datetime.now()).total_seconds())
     if secs <= 0:
-        return "скоро"
+        return tr("time_soon")
     d, rem = divmod(secs, 86400); h, rem = divmod(rem, 3600); m = rem // 60
-    if d: return f"через {d}д {h}г"
-    if h: return f"через {h}г {m}хв"
-    return f"через {m}хв"
+    if d: return tr("time_days", d=d, h=h)
+    if h: return tr("time_hours", h=h, m=m)
+    return tr("time_mins", m=m)
+
+
+def _fmt_duration(seconds: float) -> str:
+    total_min = int(seconds // 60)
+    h, m = divmod(total_min, 60)
+    return tr("duration_hm", h=h, m=m) if h else tr("duration_m", m=m)
 
 
 # --- accounts table model -------------------------------------------------
 class AccountsModel(QAbstractTableModel):
-    HEADERS = ["", "Мітка", "Логін", "Пароль", "Статус", "Нотатка", "Ост. вхід", "Додано"]
+    HEADER_KEYS = ["", "col_label", "col_login", "col_password", "col_status",
+                   "col_note", "col_last_login", "col_added"]
 
     def __init__(self, store: AccountStore):
         super().__init__()
@@ -216,6 +251,11 @@ class AccountsModel(QAbstractTableModel):
         self.rows = self.store.all()
         self.endResetModel()
 
+    def retranslate(self):
+        """Header text is looked up live in headerData, so a plain repaint
+        signal is enough to make the view re-query it after a language switch."""
+        self.headerDataChanged.emit(Qt.Horizontal, 0, len(self.HEADER_KEYS) - 1)
+
     def account_at(self, row: int):
         return self.rows[row] if 0 <= row < len(self.rows) else None
 
@@ -223,11 +263,12 @@ class AccountsModel(QAbstractTableModel):
         return len(self.rows)
 
     def columnCount(self, parent=QModelIndex()):
-        return len(self.HEADERS)
+        return len(self.HEADER_KEYS)
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
         if orientation == Qt.Horizontal and role == Qt.DisplayRole:
-            return self.HEADERS[section]
+            key = self.HEADER_KEYS[section]
+            return tr(key) if key else ""
         return None
 
     def _is_active(self, row) -> bool:
@@ -240,7 +281,9 @@ class AccountsModel(QAbstractTableModel):
             if col == 1: return a.label or "—"
             if col == 2: return a.login or "—"
             if col == 3: return "••••••" if a.password else "—"
-            if col == 4: return "🔒 налочка" if a.locked else ("● активний" if self._is_active(index.row()) else "у черзі")
+            if col == 4:
+                if a.locked: return tr("status_locked")
+                return tr("status_active") if self._is_active(index.row()) else tr("status_queued")
             if col == 5: return a.note or ""
             if col == 6: return _fmt_dt(a.last_login_at)
             if col == 7: return _fmt_dt(a.added_at)
@@ -254,7 +297,7 @@ class AccountsModel(QAbstractTableModel):
         elif role == Qt.FontRole and self._is_active(index.row()):
             f = QFont(); f.setBold(True); return f
         elif role == Qt.ToolTipRole and col == 3 and a.password:
-            return "Пароль прихований. Кнопка «Копі пароль» скопіює в буфер."
+            return tr("password_tooltip")
         return None
 
 
@@ -262,7 +305,7 @@ class AccountsModel(QAbstractTableModel):
 class AccountDialog(QDialog):
     def __init__(self, parent=None, account=None):
         super().__init__(parent)
-        self.setWindowTitle("Акаунт")
+        self.setWindowTitle(tr("dlg_account_title"))
         self.setMinimumWidth(380)
         lay = QVBoxLayout(self); lay.setContentsMargins(18, 18, 18, 18); lay.setSpacing(12)
         form = QFormLayout(); form.setSpacing(10)
@@ -270,15 +313,15 @@ class AccountDialog(QDialog):
         self.login = QLineEdit(account.login if account else "")
         self.password = QLineEdit(account.password if account else "")
         self.password.setEchoMode(QLineEdit.Password)
-        show = QCheckBox("показати пароль")
+        show = QCheckBox(tr("dlg_show_password"))
         show.toggled.connect(lambda on: self.password.setEchoMode(
             QLineEdit.Normal if on else QLineEdit.Password))
         self.note = QLineEdit(account.note if account else "")
-        form.addRow("Мітка / нік", self.label)
-        form.addRow("Steam логін", self.login)
-        form.addRow("Пароль", self.password)
+        form.addRow(tr("dlg_label"), self.label)
+        form.addRow(tr("dlg_login"), self.login)
+        form.addRow(tr("dlg_password"), self.password)
         form.addRow("", show)
-        form.addRow("Нотатка", self.note)
+        form.addRow(tr("dlg_note"), self.note)
         lay.addLayout(form)
         box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         box.accepted.connect(self.accept); box.rejected.connect(self.reject)
@@ -304,8 +347,12 @@ class SteamWorker(QThread):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
+        i18n.set_language(_saved_language())
         self.setWindowTitle("cs2bot")
-        self.resize(920, 660)
+        self.resize(960, 680)
+
+        self._running = False
+        self._play_started_at = None
 
         self.store = AccountStore()
         self._worker = None
@@ -329,9 +376,13 @@ class MainWindow(QMainWindow):
 
         self.bot_page = self._build_bot_page()
         self.acc_page = self._build_accounts_page()
+        self.about_page = self._build_about_page()
         self.pages_lay.addWidget(self.bot_page)
         self.pages_lay.addWidget(self.acc_page)
+        self.pages_lay.addWidget(self.about_page)
         self._show_page(0)
+
+        self._retranslate_ui()
 
         # Refresh countdown + auto-apply the weekly reset once a minute.
         self._tick = QTimer(self); self._tick.timeout.connect(self._refresh_accounts)
@@ -340,7 +391,7 @@ class MainWindow(QMainWindow):
 
     # --- layout builders --------------------------------------------------
     def _build_sidebar(self) -> QWidget:
-        bar = QWidget(); bar.setObjectName("sidebar"); bar.setFixedWidth(184)
+        bar = QWidget(); bar.setObjectName("sidebar"); bar.setFixedWidth(190)
         lay = QVBoxLayout(bar); lay.setContentsMargins(14, 18, 14, 18); lay.setSpacing(6)
         brand = QHBoxLayout(); brand.setSpacing(4)
         dot = QLabel("●"); dot.setObjectName("brandDot")
@@ -348,15 +399,26 @@ class MainWindow(QMainWindow):
         brand.addWidget(dot); brand.addWidget(name); brand.addStretch(1)
         lay.addLayout(brand); lay.addSpacing(14)
 
-        self.nav_bot = QPushButton("▶  Бот"); self.nav_bot.setObjectName("nav")
-        self.nav_acc = QPushButton("👥  Акаунти"); self.nav_acc.setObjectName("nav")
-        for b in (self.nav_bot, self.nav_acc):
+        self.nav_bot = QPushButton(); self.nav_bot.setObjectName("nav")
+        self.nav_acc = QPushButton(); self.nav_acc.setObjectName("nav")
+        self.nav_about = QPushButton(); self.nav_about.setObjectName("nav")
+        for b in (self.nav_bot, self.nav_acc, self.nav_about):
             b.setCheckable(True)
         self.nav_bot.clicked.connect(lambda: self._show_page(0))
         self.nav_acc.clicked.connect(lambda: self._show_page(1))
-        lay.addWidget(self.nav_bot); lay.addWidget(self.nav_acc)
+        self.nav_about.clicked.connect(lambda: self._show_page(2))
+        lay.addWidget(self.nav_bot); lay.addWidget(self.nav_acc); lay.addWidget(self.nav_about)
         lay.addStretch(1)
-        self.side_status = QLabel("Зупинено"); self.side_status.setObjectName("sub")
+
+        self.lang_box = QComboBox()
+        for code, native in i18n.LANGS:
+            self.lang_box.addItem(native, userData=code)
+        i = self.lang_box.findData(i18n.get_language())
+        if i >= 0: self.lang_box.setCurrentIndex(i)
+        self.lang_box.currentIndexChanged.connect(self._on_language_changed)
+        lay.addWidget(self.lang_box)
+
+        self.side_status = QLabel(); self.side_status.setObjectName("sub")
         lay.addWidget(self.side_status)
         return bar
 
@@ -364,18 +426,18 @@ class MainWindow(QMainWindow):
         page = QWidget(); lay = QVBoxLayout(page); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(14)
 
         head = QHBoxLayout()
-        h = QLabel("Керування ботом"); h.setObjectName("h1")
-        head.addWidget(h); head.addStretch(1)
-        self.status_pill = QLabel("Зупинено"); self.status_pill.setObjectName("pill")
+        self.h1_bot = QLabel(); self.h1_bot.setObjectName("h1")
+        head.addWidget(self.h1_bot); head.addStretch(1)
+        self.status_pill = QLabel(); self.status_pill.setObjectName("pill")
         head.addWidget(self.status_pill)
         lay.addLayout(head)
 
         # active-account strip
-        strip, s_lay = _card("Активний акаунт")
+        strip, s_lay, self.card_active_title = _card(" ")
         row = QHBoxLayout()
         self.active_lbl = QLabel("—")
         f = QFont(); f.setPointSize(14); f.setBold(True); self.active_lbl.setFont(f)
-        self.relogin_btn = QPushButton("↻  Перелогінити + запустити CS2")
+        self.relogin_btn = QPushButton()
         self.relogin_btn.setObjectName("primary")
         self.relogin_btn.clicked.connect(self._relogin_active)
         row.addWidget(self.active_lbl); row.addStretch(1); row.addWidget(self.relogin_btn)
@@ -383,20 +445,20 @@ class MainWindow(QMainWindow):
         lay.addWidget(strip)
 
         # settings card
-        card, c_lay = _card("Налаштування")
+        card, c_lay, self.card_settings_title = _card(" ")
         self.model_box = QComboBox()
         for label, value in _model_choices():
             self.model_box.addItem(label, userData=value)
         self._select_data(self.model_box, _saved_weights_choice())
         self.mode_box = QComboBox()
-        for label, mission in GAME_MODES:
-            self.mode_box.addItem(label, userData=mission)
+        for key, mission in GAME_MODES:
+            self.mode_box.addItem(tr(key), userData=mission)
         for i in range(1, self.mode_box.count()):
             self.mode_box.model().item(i).setEnabled(False)
         self.mode_box.setCurrentIndex(0)
         self.aggression_box = QComboBox()
         for key in ("calm", "medium", "aggressive"):
-            self.aggression_box.addItem(PRESET_LABELS[key], userData=key)
+            self.aggression_box.addItem(tr(AGGRESSION_KEYS[key]), userData=key)
         i = self.aggression_box.findData(_current_aggression())
         if i >= 0: self.aggression_box.setCurrentIndex(i)
 
@@ -406,11 +468,13 @@ class MainWindow(QMainWindow):
         self._select_data(self.platform_box, _saved_platform())
         self.platform_box.currentIndexChanged.connect(self._on_platform_changed)
 
+        self.field_system_lbl = QLabel(); self.field_model_lbl = QLabel()
+        self.field_mode_lbl = QLabel(); self.field_aggression_lbl = QLabel()
         grid = QFormLayout(); grid.setSpacing(10)
-        grid.addRow("Система", self.platform_box)
-        grid.addRow("Модель", self.model_box)
-        grid.addRow("Режим", self.mode_box)
-        grid.addRow("Агресивність", self.aggression_box)
+        grid.addRow(self.field_system_lbl, self.platform_box)
+        grid.addRow(self.field_model_lbl, self.model_box)
+        grid.addRow(self.field_mode_lbl, self.mode_box)
+        grid.addRow(self.field_aggression_lbl, self.aggression_box)
         c_lay.addLayout(grid)
 
         # Says which capture/mouse/keyboard backends the choice above implies,
@@ -419,17 +483,16 @@ class MainWindow(QMainWindow):
         self.platform_hint = QLabel(); self.platform_hint.setWordWrap(True)
         self.platform_hint.setObjectName("sub")
         c_lay.addWidget(self.platform_hint)
-        self._on_platform_changed()
 
-        self.preview_box = QCheckBox("Показувати прев'ю")
+        self.preview_box = QCheckBox()
         self.preview_box.setChecked(self.cur.preview.enabled)
-        self.auto_activate_box = QCheckBox("Авто-увімкнути все (без CAPS LOCK / \\)")
+        self.auto_activate_box = QCheckBox()
         self.auto_activate_box.setChecked(self.cur.auto_activate_all)
-        self.auto_buy_box = QCheckBox("Авто-купівля зброї")
+        self.auto_buy_box = QCheckBox()
         self.auto_buy_box.setChecked(self.cur.aim.auto_buy.enabled)
-        self.debug_box = QCheckBox("Показувати всі логи (debug)")
+        self.debug_box = QCheckBox()
         self.debug_box.setChecked(self.cur.debug_logging)
-        self.sandbox_box = QCheckBox("Запускати CS2 в пісочниці (firejail, лише X11)")
+        self.sandbox_box = QCheckBox()
         self.sandbox_box.setChecked(self.cur.sandbox_enabled)
         for b in (self.preview_box, self.auto_activate_box, self.auto_buy_box,
                   self.debug_box, self.sandbox_box):
@@ -437,19 +500,18 @@ class MainWindow(QMainWindow):
 
         self.click_hint = QLabel(); self.click_hint.setWordWrap(True); self.click_hint.setObjectName("sub")
         c_lay.addWidget(self.click_hint)
-        reset_btn = QPushButton("Скинути клік-точки")
-        reset_btn.clicked.connect(self._reset_clicks)
-        c_lay.addWidget(reset_btn, alignment=Qt.AlignLeft)
-        self._update_click_hint()
+        self.reset_clicks_btn = QPushButton()
+        self.reset_clicks_btn.clicked.connect(self._reset_clicks)
+        c_lay.addWidget(self.reset_clicks_btn, alignment=Qt.AlignLeft)
         lay.addWidget(card)
 
         # controls
         btn_row = QHBoxLayout()
-        self.play_btn = QPushButton("▶  Play"); self.play_btn.setObjectName("play")
+        self.play_btn = QPushButton(); self.play_btn.setObjectName("play")
         self.play_btn.clicked.connect(self._play)
-        self.stop_btn = QPushButton("■  Stop"); self.stop_btn.setObjectName("stop")
+        self.stop_btn = QPushButton(); self.stop_btn.setObjectName("stop")
         self.stop_btn.setEnabled(False); self.stop_btn.clicked.connect(self._stop)
-        self.stop_all_btn = QPushButton("⏹  Stop усе (+ вбити CS2)")
+        self.stop_all_btn = QPushButton()
         self.stop_all_btn.setObjectName("stopall")
         self.stop_all_btn.setEnabled(False); self.stop_all_btn.clicked.connect(self._stop_all)
         btn_row.addWidget(self.play_btn, stretch=2)
@@ -465,33 +527,36 @@ class MainWindow(QMainWindow):
         page = QWidget(); lay = QVBoxLayout(page); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(14)
 
         head = QHBoxLayout()
-        h = QLabel("Акаунти"); h.setObjectName("h1")
-        head.addWidget(h); head.addStretch(1)
+        self.h1_accounts = QLabel(); self.h1_accounts.setObjectName("h1")
+        head.addWidget(self.h1_accounts); head.addStretch(1)
         self.reset_lbl = QLabel("—"); self.reset_lbl.setObjectName("sub")
         head.addWidget(self.reset_lbl)
         lay.addLayout(head)
 
-        self.acc_auto_relogin = QCheckBox(
-            "Автоперелогін: при налочці активного одразу логінити наступний зверху")
+        self.acc_auto_relogin = QCheckBox()
         lay.addWidget(self.acc_auto_relogin)
 
         # toolbar
         tb = QHBoxLayout(); tb.setSpacing(8)
-        def mk(text, slot, obj=None):
-            b = QPushButton(text)
-            if obj: b.setObjectName(obj)
-            b.clicked.connect(slot); return b
-        tb.addWidget(mk("➕ Додати", self._acc_add, "primary"))
-        tb.addWidget(mk("✏ Редагувати", self._acc_edit))
-        tb.addWidget(mk("🔒 Налочка", self._acc_lock))
-        tb.addWidget(mk("🔓 Зняти", self._acc_unlock))
-        tb.addWidget(mk("⬆", lambda: self._acc_move(-1)))
-        tb.addWidget(mk("⬇", lambda: self._acc_move(1)))
+        self.btn_add = QPushButton(); self.btn_add.setObjectName("primary")
+        self.btn_add.clicked.connect(self._acc_add)
+        self.btn_edit = QPushButton(); self.btn_edit.clicked.connect(self._acc_edit)
+        self.btn_lock = QPushButton(); self.btn_lock.clicked.connect(self._acc_lock)
+        self.btn_unlock = QPushButton(); self.btn_unlock.clicked.connect(self._acc_unlock)
+        self.btn_up = QPushButton("⬆"); self.btn_up.clicked.connect(lambda: self._acc_move(-1))
+        self.btn_down = QPushButton("⬇"); self.btn_down.clicked.connect(lambda: self._acc_move(1))
+        self.btn_copy_login = QPushButton(); self.btn_copy_login.clicked.connect(lambda: self._acc_copy("login"))
+        self.btn_copy_password = QPushButton(); self.btn_copy_password.clicked.connect(lambda: self._acc_copy("password"))
+        self.btn_login = QPushButton(); self.btn_login.setObjectName("primary")
+        self.btn_login.clicked.connect(self._acc_login)
+        self.btn_delete = QPushButton("🗑"); self.btn_delete.setObjectName("danger")
+        self.btn_delete.clicked.connect(self._acc_delete)
+        for b in (self.btn_add, self.btn_edit, self.btn_lock, self.btn_unlock,
+                  self.btn_up, self.btn_down):
+            tb.addWidget(b)
         tb.addStretch(1)
-        tb.addWidget(mk("📋 Логін", lambda: self._acc_copy("login")))
-        tb.addWidget(mk("📋 Пароль", lambda: self._acc_copy("password")))
-        tb.addWidget(mk("▶ Залогінити", self._acc_login, "primary"))
-        tb.addWidget(mk("🗑", self._acc_delete, "danger"))
+        for b in (self.btn_copy_login, self.btn_copy_password, self.btn_login, self.btn_delete):
+            tb.addWidget(b)
         lay.addLayout(tb)
 
         self.acc_model = AccountsModel(self.store)
@@ -511,14 +576,144 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.table, stretch=1)
         return page
 
+    def _build_about_page(self) -> QWidget:
+        page = QWidget(); lay = QVBoxLayout(page); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(14)
+
+        card, c_lay, _ = _card()
+        head = QHBoxLayout(); head.setSpacing(16)
+        logo = QFrame(); logo.setObjectName("logoDot"); logo.setFixedSize(56, 56)
+        head.addWidget(logo)
+        title_col = QVBoxLayout(); title_col.setSpacing(2)
+        name_lbl = QLabel("cs2bot"); name_lbl.setObjectName("aboutName")
+        self.about_tag_lbl = QLabel(); self.about_tag_lbl.setObjectName("aboutTag")
+        self.about_tag_lbl.setWordWrap(True)
+        title_col.addWidget(name_lbl); title_col.addWidget(self.about_tag_lbl)
+        head.addLayout(title_col, stretch=1)
+        c_lay.addLayout(head)
+
+        dev_row = QHBoxLayout()
+        self.about_dev_lbl = QLabel(); self.about_dev_lbl.setObjectName("sub")
+        dev_val = QLabel(DEVELOPER)
+        f = QFont(); f.setBold(True); dev_val.setFont(f)
+        dev_row.addWidget(self.about_dev_lbl); dev_row.addWidget(dev_val); dev_row.addStretch(1)
+        c_lay.addLayout(dev_row)
+        lay.addWidget(card)
+
+        stats_row = QHBoxLayout(); stats_row.setSpacing(14)
+        self.stat_runtime_tile = self._stat_tile(stats_row)
+        self.stat_accounts_tile = self._stat_tile(stats_row)
+        self.stat_sessions_tile = self._stat_tile(stats_row)
+        self.stat_first_used_tile = self._stat_tile(stats_row)
+        lay.addLayout(stats_row)
+        lay.addStretch(1)
+        return page
+
+    def _stat_tile(self, row_layout):
+        """One small metric card (value + label). Returns (value_label,
+        caption_label) so the caller can set/retranslate both."""
+        frame, f_lay, _ = _card()
+        value = QLabel("—"); value.setObjectName("statValue")
+        caption = QLabel(); caption.setObjectName("statLabel")
+        f_lay.addWidget(value); f_lay.addWidget(caption)
+        row_layout.addWidget(frame)
+        return (value, caption)
+
+    # --- i18n ---------------------------------------------------------------
+    def _on_language_changed(self) -> None:
+        code = self.lang_box.currentData()
+        i18n.set_language(code)
+        self._retranslate_ui()
+        self._save_language_only(code)
+
+    def _save_language_only(self, code: str) -> None:
+        """Language should stick immediately, independent of Play - but
+        without dragging in every other current combo selection the way a
+        full _save_config() would (that one is only meant to fire on Play)."""
+        import json
+        try:
+            data = json.loads(botconfig.GUI_CONFIG_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+        data["language"] = code
+        botconfig.GUI_CONFIG_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    def _retranslate_ui(self) -> None:
+        self.nav_bot.setText(tr("nav_bot"))
+        self.nav_acc.setText(tr("nav_accounts"))
+        self.nav_about.setText(tr("nav_about"))
+        self.side_status.setText(tr("status_running") if self._running else tr("status_stopped"))
+
+        self.h1_bot.setText(tr("h1_bot"))
+        self.status_pill.setText(tr("status_running") if self._running else tr("status_stopped"))
+        self.card_active_title.setText(tr("card_active_account"))
+        self.relogin_btn.setText(tr("btn_relogin"))
+        self.card_settings_title.setText(tr("card_settings"))
+        self.field_system_lbl.setText(tr("field_system"))
+        self.field_model_lbl.setText(tr("field_model"))
+        self.field_mode_lbl.setText(tr("field_mode"))
+        self.field_aggression_lbl.setText(tr("field_aggression"))
+        self.preview_box.setText(tr("chk_preview"))
+        self.auto_activate_box.setText(tr("chk_auto_activate"))
+        self.auto_buy_box.setText(tr("chk_auto_buy"))
+        self.debug_box.setText(tr("chk_debug"))
+        self.sandbox_box.setText(tr("chk_sandbox"))
+        self.reset_clicks_btn.setText(tr("btn_reset_clicks"))
+        self.play_btn.setText(tr("btn_play"))
+        self.stop_btn.setText(tr("btn_stop"))
+        self.stop_all_btn.setText(tr("btn_stop_all"))
+        for i, (key, _mission) in enumerate(GAME_MODES):
+            self.mode_box.setItemText(i, tr(key))
+        for i, key in enumerate(("calm", "medium", "aggressive")):
+            self.aggression_box.setItemText(i, tr(AGGRESSION_KEYS[key]))
+        self._rebuild_choice_box(self.model_box, _model_choices())
+        self._rebuild_choice_box(self.platform_box, _platform_choices())
+
+        self.h1_accounts.setText(tr("h1_accounts"))
+        self.acc_auto_relogin.setText(tr("chk_auto_relogin"))
+        self.btn_add.setText(tr("btn_add"))
+        self.btn_edit.setText(tr("btn_edit"))
+        self.btn_lock.setText(tr("btn_lock"))
+        self.btn_unlock.setText(tr("btn_unlock"))
+        self.btn_copy_login.setText(tr("btn_copy_login"))
+        self.btn_copy_password.setText(tr("btn_copy_password"))
+        self.btn_login.setText(tr("btn_login"))
+        if hasattr(self, "acc_model"):
+            self.acc_model.retranslate()
+
+        self.about_tag_lbl.setText(tr("about_tagline"))
+        self.about_dev_lbl.setText(tr("about_developer") + ":")
+        self.stat_runtime_tile[1].setText(tr("stat_runtime"))
+        self.stat_accounts_tile[1].setText(tr("stat_accounts"))
+        self.stat_sessions_tile[1].setText(tr("stat_sessions"))
+        self.stat_first_used_tile[1].setText(tr("stat_first_used"))
+
+        self._update_click_hint()
+        self._on_platform_changed()
+        self._refresh_stats()
+
     # --- navigation -------------------------------------------------------
     def _show_page(self, i: int):
         self.bot_page.setVisible(i == 0)
         self.acc_page.setVisible(i == 1)
+        self.about_page.setVisible(i == 2)
         self.nav_bot.setChecked(i == 0)
         self.nav_acc.setChecked(i == 1)
+        self.nav_about.setChecked(i == 2)
         if i == 1:
             self._refresh_accounts()
+        elif i == 2:
+            self._refresh_stats()
+
+    # --- stats --------------------------------------------------------------
+    def _refresh_stats(self) -> None:
+        if not hasattr(self, "stat_runtime_tile"):
+            return
+        total, _locked = self.store.counts()
+        self.stat_runtime_tile[0].setText(_fmt_duration(stats.get_total_runtime_s()))
+        self.stat_accounts_tile[0].setText(str(total))
+        self.stat_sessions_tile[0].setText(str(stats.get_session_count()))
+        first = stats.get_first_used()
+        self.stat_first_used_tile[0].setText(_fmt_dt(first) if first else tr("never"))
 
     # --- accounts actions -------------------------------------------------
     def _selected_account(self):
@@ -533,16 +728,14 @@ class MainWindow(QMainWindow):
         self.acc_model.refresh()
         total, locked = self.store.counts()
         nr = next_reset_dt()
-        self.reset_lbl.setText(
-            f"Скид налочок: середа 03:00 ({_fmt_left(nr)})   ·   "
-            f"активних {total - locked}/{total}")
+        self.reset_lbl.setText(tr("reset_countdown", left=_fmt_left(nr), a=total - locked, b=total))
         self._refresh_active_strip()
 
     def _refresh_active_strip(self):
         a = self.store.active()
         if a is None:
             total, _ = self.store.counts()
-            self.active_lbl.setText("немає вільних (усі в налочці)" if total else "акаунтів нема")
+            self.active_lbl.setText(tr("no_free_accounts") if total else tr("no_accounts"))
             self.relogin_btn.setEnabled(False)
         else:
             self.active_lbl.setText(f"{a.label or a.login or '—'}")
@@ -568,7 +761,8 @@ class MainWindow(QMainWindow):
     def _acc_delete(self):
         a = self._selected_account()
         if not a: return
-        if QMessageBox.question(self, "Видалити", f"Видалити акаунт «{a.label or a.login}»?") \
+        if QMessageBox.question(self, tr("confirm_delete_title"),
+                                tr("confirm_delete_msg", name=a.label or a.login)) \
                 == QMessageBox.Yes:
             self.store.delete(a.id)
             self._refresh_accounts()
@@ -600,7 +794,8 @@ class MainWindow(QMainWindow):
         a = self._selected_account()
         if not a: return
         QApplication.clipboard().setText(getattr(a, field) or "")
-        self.statusBar().showMessage(f"Скопійовано {field}", 2000)
+        field_name = tr("field_login_name") if field == "login" else tr("field_password_name")
+        self.statusBar().showMessage(tr("copied", field=field_name), 2000)
 
     def _acc_login(self):
         a = self._selected_account()
@@ -611,16 +806,16 @@ class MainWindow(QMainWindow):
     def _relogin_active(self):
         a = self.store.active()
         if a is None:
-            self._append_log("[gui] нема активного акаунта для логіну\n")
+            self._append_log(tr("log_no_active_account"))
             return
         self._start_login(a)
 
     def _start_login(self, a):
         if self._worker and self._worker.isRunning():
-            self._append_log("[gui] логін уже виконується\n")
+            self._append_log(tr("log_login_in_progress"))
             return
         self._show_page(0)  # show the log
-        self._append_log(f"\n[gui] логін як «{a.label or a.login}»...\n")
+        self._append_log(tr("log_logging_in_as", name=a.label or a.login))
         self.store.mark_login(a.id)
         self._worker = SteamWorker(a.login, a.password, launch=True)
         self._worker.log.connect(lambda m: self._append_log(m + "\n"))
@@ -632,7 +827,20 @@ class MainWindow(QMainWindow):
         i = box.findData(value)
         box.setCurrentIndex(i if i >= 0 else 0)
 
+    def _rebuild_choice_box(self, box: QComboBox, choices) -> None:
+        """Re-populate a dynamically-labeled combo (model/platform) after a
+        language switch, keeping whatever was selected."""
+        keep = box.currentData()
+        box.blockSignals(True)
+        box.clear()
+        for label, value in choices:
+            box.addItem(label, userData=value)
+        box.blockSignals(False)
+        self._select_data(box, keep)
+
     def _on_platform_changed(self) -> None:
+        if not hasattr(self, "platform_box"):
+            return
         profile = platform_profiles.resolve(self.platform_box.currentData())
         problems = platform_profiles.check(profile)
         try:
@@ -641,8 +849,8 @@ class MainWindow(QMainWindow):
             grabber = next((g for g in profile.grabbers if g in have), "—")
         except Exception:
             grabber = "—"
-        info = (f"Захоплення: {grabber} · миша: {profile.mice[0] if profile.mice else '—'}"
-                f" · клавіатура: {profile.keyboards[0] if profile.keyboards else '—'}")
+        info = tr("hint_capture", a=grabber, b=(profile.mice[0] if profile.mice else '—'),
+                  c=(profile.keyboards[0] if profile.keyboards else '—'))
         if problems:
             self.platform_hint.setText(
                 f"{info}<br><span style='color:{AMBER}'>⚠ " + "; ".join(problems) + "</span>")
@@ -654,15 +862,13 @@ class MainWindow(QMainWindow):
                                      self.proc.state() == QProcess.NotRunning)
 
     def _update_click_hint(self) -> None:
+        if not hasattr(self, "click_hint"):
+            return
         n = _click_points_count()
         if n:
-            self.click_hint.setText(
-                f"Клік-точки автозапуску: записано {n}. "
-                f"ctrl+shift+k в грі — скинути й записати наново.")
+            self.click_hint.setText(tr("clicks_recorded", n=n))
         else:
-            self.click_hint.setText(
-                "Клік-точки автозапуску не записано (буде запасний варіант, ймовірно неточний). "
-                "В грі навести на кожну кнопку по черзі (Play, Practice, режим, GO...) і тиснути ctrl+k.")
+            self.click_hint.setText(tr("clicks_missing"))
 
     def _reset_clicks(self) -> None:
         CLICKS_FILE.unlink(missing_ok=True)
@@ -684,6 +890,7 @@ class MainWindow(QMainWindow):
             "debug_logging": self.debug_box.isChecked(),
             "sandbox_enabled": self.sandbox_box.isChecked(),
             "aggression": self.aggression_box.currentData(),
+            "language": i18n.get_language(),
         }
         botconfig.GUI_CONFIG_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
@@ -693,7 +900,9 @@ class MainWindow(QMainWindow):
                   self.sandbox_box, self.aggression_box, self.platform_box):
             w.setEnabled(enabled)
 
-    def _set_status(self, text: str) -> None:
+    def _set_status(self, running: bool) -> None:
+        self._running = running
+        text = tr("status_running") if running else tr("status_stopped")
         self.status_pill.setText(text)
         self.side_status.setText(text)
 
@@ -705,11 +914,12 @@ class MainWindow(QMainWindow):
         self.log.clear()
         self.proc.setWorkingDirectory(str(ROOT))
         self.proc.start(sys.executable, ["main.py"])
+        self._play_started_at = time.perf_counter()
         self.play_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.stop_all_btn.setEnabled(True)
         self._toggle_inputs(False)
-        self._set_status("Працює...")
+        self._set_status(True)
 
     def _stop(self) -> None:
         if self.proc.state() == QProcess.NotRunning:
@@ -723,20 +933,24 @@ class MainWindow(QMainWindow):
         try:
             subprocess.run(["pkill", "-f", "linuxsteamrt64/cs2"], check=False)
         except Exception as e:
-            self._append_log(f"\n[gui] could not kill CS2: {e}\n")
+            self._append_log(tr("log_could_not_kill_cs2", e=e))
 
     def _on_output(self) -> None:
         text = bytes(self.proc.readAllStandardOutput()).decode("utf-8", "replace")
         self._append_log(text)
 
     def _on_finished(self) -> None:
+        if self._play_started_at is not None:
+            stats.add_session(time.perf_counter() - self._play_started_at)
+            self._play_started_at = None
         self.play_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self.stop_all_btn.setEnabled(False)
         self._toggle_inputs(True)
-        self._set_status("Зупинено")
+        self._set_status(False)
         self._update_click_hint()
         self._on_platform_changed()   # keeps Play disabled for unsupported profiles
+        self._refresh_stats()
 
     def closeEvent(self, event) -> None:
         if self.proc.state() != QProcess.NotRunning:

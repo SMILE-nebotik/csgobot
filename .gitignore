@@ -190,6 +190,9 @@ _untracked
 # Steam account pool - local DB with plaintext passwords, never in git
 accounts.db
 
+# Usage stats for the About page - local counters, not source
+stats.json
+
 # Training output (ultralytics writes runs/detect/... - artifacts, not source)
 runs/
 

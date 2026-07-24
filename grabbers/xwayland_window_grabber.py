@@ -24,6 +24,7 @@ more than the capture). SharedFrameBuffer.write copies it straight away, which
 is the only consumer; anything holding on to a frame must copy it first.
 """
 import logging
+import time
 from typing import Any, Dict, Optional
 
 import numpy as np
@@ -34,6 +35,9 @@ logger = logging.getLogger(__name__)
 
 # Frames between window-position re-reads (see _refresh_origin).
 _ORIGIN_EVERY = 10
+# Minimum gap between repeated "capture failed" warnings, so a persistent
+# failure doesn't flood the log at frame rate.
+_FAIL_LOG_EVERY_S = 2.0
 
 
 class XWaylandWindowGrabber(BaseGrabber):
@@ -57,9 +61,11 @@ class XWaylandWindowGrabber(BaseGrabber):
 
         self._sct = mss.MSS()
         self._impl = self._sct._impl
-        # Whatever xcb wrapper type the root drawable uses, so a raw XID can be
-        # substituted for it.
+        # Whatever xcb wrapper types the root drawable/visual use, so this
+        # window's own values can be substituted in the same shape.
         self._drawable_type = type(self._impl.drawable)
+        self._visualid_type = type(self._impl.drawable_visual_id)
+        self._last_fail_log = 0.0
 
     # --- window lookup ---------------------------------------------------
     def _matches(self, win) -> bool:
@@ -106,9 +112,25 @@ class XWaylandWindowGrabber(BaseGrabber):
         if self._win is None:
             return False
         self._impl.drawable = self._drawable_type(self._win.id)
+        # mss/XShmGetImage rejects the reply unless depth+visual match what it
+        # was told to expect - it reads those from the ROOT screen at MSS()
+        # construction, and CS2's window (GL/Vulkan compositing surface) is
+        # not guaranteed to share the root's visual. Without this every grab
+        # on the substituted drawable raised and the code below caught it,
+        # cleared self._win, and re-bound next frame - forever, never
+        # actually returning a frame (looked like a capture-bound/retry loop
+        # in the log with no visible error, since the exception only logged
+        # at DEBUG).
+        try:
+            self._impl.drawable_depth = self._win.get_geometry().depth
+            self._impl.drawable_visual_id = self._visualid_type(
+                self._win.get_attributes().visual)
+        except Exception as e:
+            logger.warning(f"Could not read window depth/visual, capture "
+                           f"will likely fail: {e}")
         self._refresh_origin()
         logger.info(f"XWayland capture bound to window 0x{self._win.id:x} "
-                    f"at {self._origin}")
+                    f"at {self._origin} (depth={self._impl.drawable_depth})")
         return True
 
     def _refresh_origin(self) -> None:
@@ -178,7 +200,13 @@ class XWaylandWindowGrabber(BaseGrabber):
             out[sy - y:ey - y, sx - x:ex - x] = sub[:rw * rh * 4].reshape(rh, rw, 4)
             return out
         except Exception as e:
-            logger.debug(f"XWayland window capture failed: {e}")
+            # Throttled to a real level: this used to be DEBUG-only, so a
+            # capture that failed on every single frame produced no visible
+            # error at all - just an endless stream of "bound" re-resolves.
+            now = time.monotonic()
+            if now - self._last_fail_log >= _FAIL_LOG_EVERY_S:
+                self._last_fail_log = now
+                logger.warning(f"XWayland window capture failed: {e}")
             self._win = None                    # force a re-resolve next frame
             return None
 
