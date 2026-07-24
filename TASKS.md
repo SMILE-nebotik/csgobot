@@ -45,6 +45,43 @@
 
 ## Зроблено (2026-07-19)
 
+- **CS2 у пісочниці - firejail, лише X11 (2026-07-24).** Мета - захистити
+  хост від багів у грі/боті, не anti-cheat. Steam single-instance: `steam
+  <uri>` лише пересилає URI ІСНУЮЧОМУ клієнту, тому щоб CS2 реально
+  опинилась у пісочниці, сам Steam-клієнт має стартувати всередині firejail.
+  Новий `sandbox/launcher.py`: `find_unsandboxed_steam_pid()` читає
+  `~/.steampid` і йде по `/proc`-ланцюжку батьків шукаючи `firejail`; якщо
+  клієнт живий і не запісочений - `stop_unsandboxed_steam()` гасить чисто
+  (`steam -shutdown`, не `pkill -9`) і чекає виходу, тоді `launch_cs2()`
+  піднімає новий через `firejail --profile=steam steam <uri>` (системний
+  профіль пакету вже whitelist'ить `~/.local/share/Steam` цілком - там і
+  CS2, і GSI cfg-шлях, окремий профіль не знадобився). `main.py::_launch_cs2`
+  - новий тонкий хук: делегує в sandbox лише коли `sandbox_enabled=True` і
+  активний профіль `linux_x11` (`sandbox/launcher.py::is_applicable`) -
+  Hyprland/Windows код не займано взагалі, як просив користувач. Якщо
+  firejail не встановлено - падає назад на звичайний запуск, не блокує бота.
+  `AppConfig.sandbox_enabled=False` за замовчуванням (опт-ін), GUI-чекбокс
+  "Запускати CS2 в пісочниці", `check_linux.py` попереджає якщо увімкнено
+  без firejail. Встановив `firejail` (`sudo pacman -S firejail`) на цій
+  машині. Перевірено офлайн: чиста логіка `find_unsandboxed_steam_pid`/
+  `build_firejail_launch_cmd` (5 кейсів: нема steam / stale pid / звичайний
+  запущений / вже запісочений / self-referential ppid) і `is_applicable`
+  гейтинг (x11+on / hyprland+on / x11+off).
+  **Живий запуск перевірено того ж дня:** увімкнув `sandbox_enabled`,
+  викликав `launch_cs2()` напряму - незапісочений Steam (був живий, pid у
+  `~/.steampid`) коректно вимкнувся через `-shutdown`, `firejail --list`
+  показав новий процес, CS2 стартувала вкладено (reaper → 
+  SteamLinuxRuntime_sniper → cs2), реально вантажила GPU (nvidia-smi:
+  31%, 3.7GB VRAM - GPU passthrough крізь firejail працює без окремих
+  правил). Перше завантаження в новому оточенні тривало ~7 хв (мабуть,
+  перекомпіляція шейдер-кешу) без вікна - **виявилось хибним тривожним
+  сигналом:** гра насправді вже піднялась і була видима/клікабельна,
+  просто мій діагностичний `xdotool search --name "Counter-Strike 2"`
+  (сирий one-liner) не той запит. Реальна ботівська функція
+  `utils.window.get_window_rect_safe("Counter-Strike 2")` знайшла вікно
+  без проблем: `(320, 260, 1920, 1080)`. Фіча робоча, `sandbox_enabled`
+  лишається `False` за замовчуванням (опт-ін через GUI-чекбокс).
+
 - **Захоплення вікна переведено на mss/MIT-SHM + точна форма кадру (2026-07-23).**
   Перший живий запуск упав: `Grabber returned shape (1080, 1920, 3), expected
   (1088, 1920, 4)`. Дві помилки в моєму грабері: (1) віддавав 3 канали, а

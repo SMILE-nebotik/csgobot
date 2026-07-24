@@ -626,6 +626,14 @@ class AppConfig:
     # finishes rendering its UI) - not needed if CS2 was already running.
     cs2_launch_settle_s: float = 10.0
 
+    # Run CS2 (via a firejailed Steam client) in an OS-level sandbox instead
+    # of directly on the host - contains bugs in the game or the bot, not an
+    # anti-cheat workaround. Only wired up for the linux_x11 platform profile
+    # (sandbox/launcher.py::is_applicable) - Hyprland/Windows are untouched.
+    # Off by default: opt in once you've verified it live (see TASKS.md).
+    sandbox_enabled: bool = False
+    sandbox_tool: str = "firejail"
+
     # If True, aim + movement are ON from bot start - no need to press
     # CAPS LOCK / '\' first. Hotkeys still work on top.
     auto_activate_all: bool = False
@@ -782,6 +790,8 @@ def _apply_gui_overrides(config: AppConfig) -> None:
         config.preview.enabled = bool(data["preview_enabled"])
     if "auto_activate_all" in data:
         config.auto_activate_all = bool(data["auto_activate_all"])
+    if "sandbox_enabled" in data:
+        config.sandbox_enabled = bool(data["sandbox_enabled"])
     if "auto_buy_enabled" in data:
         config.aim.auto_buy.enabled = bool(data["auto_buy_enabled"])
     if "debug_logging" in data:

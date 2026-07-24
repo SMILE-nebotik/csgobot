@@ -429,7 +429,10 @@ class MainWindow(QMainWindow):
         self.auto_buy_box.setChecked(self.cur.aim.auto_buy.enabled)
         self.debug_box = QCheckBox("Показувати всі логи (debug)")
         self.debug_box.setChecked(self.cur.debug_logging)
-        for b in (self.preview_box, self.auto_activate_box, self.auto_buy_box, self.debug_box):
+        self.sandbox_box = QCheckBox("Запускати CS2 в пісочниці (firejail, лише X11)")
+        self.sandbox_box.setChecked(self.cur.sandbox_enabled)
+        for b in (self.preview_box, self.auto_activate_box, self.auto_buy_box,
+                  self.debug_box, self.sandbox_box):
             c_lay.addWidget(b)
 
         self.click_hint = QLabel(); self.click_hint.setWordWrap(True); self.click_hint.setObjectName("sub")
@@ -679,6 +682,7 @@ class MainWindow(QMainWindow):
             "auto_activate_all": self.auto_activate_box.isChecked(),
             "auto_buy_enabled": self.auto_buy_box.isChecked(),
             "debug_logging": self.debug_box.isChecked(),
+            "sandbox_enabled": self.sandbox_box.isChecked(),
             "aggression": self.aggression_box.currentData(),
         }
         botconfig.GUI_CONFIG_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -686,7 +690,7 @@ class MainWindow(QMainWindow):
     def _toggle_inputs(self, enabled: bool) -> None:
         for w in (self.model_box, self.mode_box, self.preview_box,
                   self.auto_activate_box, self.auto_buy_box, self.debug_box,
-                  self.aggression_box, self.platform_box):
+                  self.sandbox_box, self.aggression_box, self.platform_box):
             w.setEnabled(enabled)
 
     def _set_status(self, text: str) -> None:

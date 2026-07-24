@@ -156,6 +156,29 @@ def check_yolo_weights():
     return True
 
 
+def check_sandbox():
+    """Only relevant if sandbox_enabled=True in config - firejail must be
+    installed for CS2 to actually launch sandboxed (sandbox/launcher.py falls
+    back to a plain launch otherwise, so this is a warning, not a blocker)."""
+    import shutil as _shutil
+    from config import create_default_config
+
+    try:
+        config = create_default_config()
+    except Exception as e:
+        logger.error(f"✗ Could not resolve config: {e}")
+        return False
+    if not config.sandbox_enabled:
+        logger.info("○ sandbox_enabled=False - CS2 запускається без пісочниці")
+        return True
+    if _shutil.which("firejail"):
+        logger.info("✓ firejail встановлено - CS2 запускатиметься в пісочниці")
+        return True
+    logger.warning("✗ sandbox_enabled=True, але firejail не встановлено")
+    logger.warning("  Встанови: sudo pacman -S firejail")
+    return False
+
+
 def check_keyboard_permissions():
     """Check that global hotkeys can read the input devices - WITHOUT root.
 
@@ -195,6 +218,7 @@ def main():
         "CUDA": check_cuda(),
         "YOLO weights": check_yolo_weights(),
         "Keyboard library": check_keyboard_permissions(),
+        "Sandbox (firejail)": check_sandbox(),
     }
 
     logger.info("=" * 60)

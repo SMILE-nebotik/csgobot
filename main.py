@@ -1862,6 +1862,18 @@ def _launch_steam_uri(uri: str) -> None:
     subprocess.Popen(cmd)
 
 
+def _launch_cs2(config: AppConfig, uri: str) -> None:
+    """Routes through the firejail sandbox (sandbox/launcher.py) when
+    config.sandbox_enabled and we're on the linux_x11 profile; falls straight
+    through to the plain launcher otherwise (Hyprland/Windows untouched)."""
+    if config.sandbox_enabled:
+        from sandbox.launcher import launch_cs2, is_applicable
+        if is_applicable(config):
+            launch_cs2(config, uri, _launch_steam_uri)
+            return
+    _launch_steam_uri(uri)
+
+
 def _sync_gsi_cfg(config: AppConfig) -> None:
     """Copy gsi/gamestate_integration_cs2bot.cfg into CS2's cfg folder when it
     differs from what's deployed there, so edits here always reach the game.
@@ -1903,7 +1915,7 @@ def _ensure_cs2_running(config: AppConfig) -> None:
         pass
     logger.info("CS2 not running - launching via Steam...")
     try:
-        _launch_steam_uri("steam://rungameid/730")
+        _launch_cs2(config, "steam://rungameid/730")
     except Exception as e:
         logger.warning(f"Could not launch Steam: {e}")
         return
