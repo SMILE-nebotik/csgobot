@@ -1,12 +1,5 @@
-"""Switch the logged-in Steam account and (optionally) launch CS2.
-
-`steam -login <user> <pass>` is Steam's own account switcher on Linux: it logs
-out whoever is active and signs the given account in. We shut Steam down first
-so the switch takes cleanly, then log in and hand it the CS2 run URI.
-
-Honest limits: Steam Guard / 2FA may still pop its own dialog the FIRST time an
-account signs in on this machine - type the code once and Steam remembers it,
-after which this is fully automatic. Nothing here can bypass that.
+"""
+Steam Guard mobile-auth TOTP codes generated straight from an account's
 """
 import os
 import shutil
@@ -14,6 +7,8 @@ import subprocess
 import sys
 import time
 from typing import Callable, Optional
+
+from .totp import generate_code
 
 CS2_URI = "steam://rungameid/730"
 Logger = Callable[[str], None]
@@ -60,7 +55,8 @@ def _steam_running() -> bool:
 
 
 def switch_account(login: str, password: str, launch_game: bool = True,
-                   on_log: Optional[Logger] = None, shutdown_wait_s: float = 12.0) -> None:
+                   on_log: Optional[Logger] = None, shutdown_wait_s: float = 12.0,
+                   shared_secret: str = "") -> None:
     """Log the given account into Steam; launch CS2 too if launch_game.
 
     Never raises - problems are reported through on_log so the GUI keeps going.
@@ -77,12 +73,21 @@ def switch_account(login: str, password: str, launch_game: bool = True,
             while _steam_running() and time.time() < deadline:
                 time.sleep(0.5)
             time.sleep(1.0)  # let the socket free up before re-launch
+        if shared_secret:
+            # generated right before -login, not before shutdown - the
+            # 30s TOTP window would otherwise burn away during the wait above.
+            code = generate_code(shared_secret)
+            log(f"[steam] Guard код: {code} (дійсний ~30с)")
         args = ["-login", login, password]
         if launch_game:
             args.append(CS2_URI)
         log(f"[steam] логінюся як {login}" + (" + запуск CS2" if launch_game else ""))
         _run(args, log)
-        log("[steam] команду відправлено. Якщо Steam Guard спитає код — введи "
-            "вручну (один раз на акаунт на цій машині).")
+        if shared_secret:
+            log("[steam] команду відправлено. Якщо Steam Guard спитає код — "
+                "код вище, дійсний ще кілька секунд (за потреби онови вкладку).")
+        else:
+            log("[steam] команду відправлено. Якщо Steam Guard спитає код — введи "
+                "вручну (один раз на акаунт на цій машині).")
     except Exception as e:
         log(f"[steam] помилка перемикання: {e}")

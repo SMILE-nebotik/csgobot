@@ -1,16 +1,6 @@
-"""Steam account pool with weekly-reset rotation, backed by SQLite.
+"""
+Steam account pool with weekly-reset rotation, backed by SQLite.
 
-The bot plays under whatever Steam account is logged in. Accounts pick up a
-competitive cooldown ("налочка"); a locked account sinks to the bottom and the
-top unlocked one becomes active. Every Wednesday 03:00 (local) all locks clear
-at once - that is the whole reset rule, not a per-account timer.
-
-Ordering is `locked ASC, position ASC`: unlocked rows stay in their manual
-order, locked rows fall below them without being physically moved, so a reset
-just flips the flag and they return to where they were.
-
-Passwords are stored in plaintext - that is the price of `steam -login`
-autologin (accounts/steam.py). The db lives in .gitignore.
 """
 import sqlite3
 from dataclasses import dataclass
@@ -30,6 +20,7 @@ class Account:
     login: str
     password: str
     note: str
+    shared_secret: str
     position: int
     locked: bool
     locked_at: Optional[str]
@@ -79,6 +70,16 @@ class AccountStore:
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
         """)
         self.db.commit()
+        self._migrate_shared_secret()
+
+    def _migrate_shared_secret(self) -> None:
+        """Steam Guard TOTP secret, added after the original schema - older
+        accounts.db files won't have this column yet."""
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(accounts)")}
+        if "shared_secret" not in cols:
+            self.db.execute(
+                "ALTER TABLE accounts ADD COLUMN shared_secret TEXT NOT NULL DEFAULT ''")
+            self.db.commit()
 
     # --- weekly reset ---------------------------------------------------
     def _meta_get(self, key: str) -> Optional[str]:
@@ -128,21 +129,21 @@ class AccountStore:
             id=r["id"], label=r["label"], login=r["login"], password=r["password"],
             note=r["note"], position=r["position"], locked=bool(r["locked"]),
             locked_at=r["locked_at"], added_at=r["added_at"],
-            last_login_at=r["last_login_at"])
+            last_login_at=r["last_login_at"], shared_secret=r["shared_secret"])
 
     # --- writes ---------------------------------------------------------
-    def add(self, label="", login="", password="", note="") -> int:
+    def add(self, label="", login="", password="", note="", shared_secret="") -> int:
         pos = (self.db.execute(
             "SELECT COALESCE(MAX(position),-1)+1 FROM accounts").fetchone()[0])
         cur = self.db.execute(
-            "INSERT INTO accounts(label,login,password,note,position,added_at) "
-            "VALUES(?,?,?,?,?,?)",
-            (label, login, password, note, pos, datetime.now().isoformat()))
+            "INSERT INTO accounts(label,login,password,note,shared_secret,position,added_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (label, login, password, note, shared_secret, pos, datetime.now().isoformat()))
         self.db.commit()
         return cur.lastrowid
 
     def update(self, acc_id: int, **fields) -> None:
-        allowed = {"label", "login", "password", "note"}
+        allowed = {"label", "login", "password", "note", "shared_secret"}
         cols = {k: v for k, v in fields.items() if k in allowed}
         if not cols:
             return

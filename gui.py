@@ -10,7 +10,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
-    QDialogButtonBox, QFormLayout, QFrame, QGraphicsDropShadowEffect,
+    QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGraphicsDropShadowEffect,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox,
     QPushButton, QTableView, QTextEdit, QVBoxLayout, QWidget,
 )
@@ -22,6 +22,7 @@ import platform_profiles
 import stats
 from accounts import AccountStore, next_reset_dt
 from accounts.steam import switch_account
+from accounts.totp import code_from_mafile_path
 from i18n import tr
 from presets import AGGRESSION_PRESETS
 
@@ -317,31 +318,57 @@ class AccountDialog(QDialog):
         show.toggled.connect(lambda on: self.password.setEchoMode(
             QLineEdit.Normal if on else QLineEdit.Password))
         self.note = QLineEdit(account.note if account else "")
+        self.shared_secret = QLineEdit(account.shared_secret if account else "")
+        self.shared_secret.setEchoMode(QLineEdit.Password)
+        load_mafile_btn = QPushButton(tr("dlg_load_mafile"))
+        load_mafile_btn.clicked.connect(self._load_mafile)
+        secret_row = QHBoxLayout(); secret_row.setSpacing(6)
+        secret_row.addWidget(self.shared_secret); secret_row.addWidget(load_mafile_btn)
         form.addRow(tr("dlg_label"), self.label)
         form.addRow(tr("dlg_login"), self.login)
         form.addRow(tr("dlg_password"), self.password)
         form.addRow("", show)
         form.addRow(tr("dlg_note"), self.note)
+        form.addRow(tr("dlg_shared_secret"), secret_row)
         lay.addLayout(form)
         box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         box.accepted.connect(self.accept); box.rejected.connect(self.reject)
         lay.addWidget(box)
 
+    def _load_mafile(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("dlg_load_mafile"), "", "maFile (*.maFile);;All files (*)")
+        if not path:
+            return
+        try:
+            account_name, secret = code_from_mafile_path(path)
+        except Exception as e:
+            QMessageBox.warning(self, tr("dlg_account_title"), tr("dlg_mafile_error", e=e))
+            return
+        self.shared_secret.setText(secret)
+        if account_name and not self.login.text().strip():
+            self.login.setText(account_name)
+        QMessageBox.information(self, tr("dlg_account_title"),
+                                tr("dlg_mafile_loaded", name=Path(path).name))
+
     def values(self):
         return dict(label=self.label.text().strip(), login=self.login.text().strip(),
-                    password=self.password.text(), note=self.note.text().strip())
+                    password=self.password.text(), note=self.note.text().strip(),
+                    shared_secret=self.shared_secret.text().strip())
 
 
 # --- steam autologin worker (keeps UI responsive) -------------------------
 class SteamWorker(QThread):
     log = Signal(str)
 
-    def __init__(self, login, password, launch=True):
+    def __init__(self, login, password, launch=True, shared_secret=""):
         super().__init__()
         self._login = login; self._password = password; self._launch = launch
+        self._shared_secret = shared_secret
 
     def run(self):
-        switch_account(self._login, self._password, self._launch, on_log=self.log.emit)
+        switch_account(self._login, self._password, self._launch, on_log=self.log.emit,
+                       shared_secret=self._shared_secret)
 
 
 class MainWindow(QMainWindow):
@@ -817,7 +844,8 @@ class MainWindow(QMainWindow):
         self._show_page(0)  # show the log
         self._append_log(tr("log_logging_in_as", name=a.label or a.login))
         self.store.mark_login(a.id)
-        self._worker = SteamWorker(a.login, a.password, launch=True)
+        self._worker = SteamWorker(a.login, a.password, launch=True,
+                                   shared_secret=a.shared_secret)
         self._worker.log.connect(lambda m: self._append_log(m + "\n"))
         self._worker.finished.connect(self._refresh_accounts)
         self._worker.start()

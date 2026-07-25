@@ -48,6 +48,10 @@ STRINGS: Dict[str, Dict[str, str]] = {
     "dlg_password":    {"uk": "Пароль", "en": "Password", "ru": "Пароль"},
     "dlg_show_password": {"uk": "показати пароль", "en": "show password", "ru": "показать пароль"},
     "dlg_note":        {"uk": "Нотатка", "en": "Note", "ru": "Заметка"},
+    "dlg_shared_secret": {"uk": "Shared secret (Steam Guard)", "en": "Shared secret (Steam Guard)", "ru": "Shared secret (Steam Guard)"},
+    "dlg_load_mafile": {"uk": "Завантажити .maFile…", "en": "Load .maFile…", "ru": "Загрузить .maFile…"},
+    "dlg_mafile_loaded": {"uk": "Секрет завантажено з {name}", "en": "Secret loaded from {name}", "ru": "Секрет загружен из {name}"},
+    "dlg_mafile_error": {"uk": "Не вдалося прочитати .maFile: {e}", "en": "Failed to read .maFile: {e}", "ru": "Не удалось прочитать .maFile: {e}"},
 
     # --- relative time ---
     "time_soon":   {"uk": "скоро", "en": "soon", "ru": "скоро"},
